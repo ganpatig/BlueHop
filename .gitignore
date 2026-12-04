@@ -1,0 +1,12 @@
+bin/
+obj/
+.gradle/
+build/
+local.properties
+*.jks
+*.password.txt
+dist/
+*.apk
+.idea/
+.vs/
+*.user

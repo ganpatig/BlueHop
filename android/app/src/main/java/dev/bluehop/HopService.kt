@@ -1,0 +1,583 @@
+package dev.bluehop
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.media.AudioManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.KeyEvent
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+enum class Via { WIFI, BLUETOOTH, INTERNET }
+
+class Peer(val id: String) {
+    @Volatile var name = ""
+    @Volatile var plat = ""
+    @Volatile var lan: InetAddress? = null
+    @Volatile var headsets: Map<String, Pair<String, Boolean>> = emptyMap()
+    @Volatile var playing = false
+    @Volatile var lastWifi = -1_000_000L
+    @Volatile var lastBluetooth = -1_000_000L
+    @Volatile var lastInternet = -1_000_000L
+    fun has(mac: String) = headsets[mac]?.second == true
+
+    /** Hellos come every 2 s on Wi-Fi, 5 s on Bluetooth and 30 s through the internet relay. */
+    fun fresh(v: Via): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return when (v) {
+            Via.WIFI -> now - lastWifi < 8_000
+            Via.BLUETOOTH -> now - lastBluetooth < 16_000
+            Via.INTERNET -> now - lastInternet < 75_000
+        }
+    }
+    val online get() = fresh(Via.WIFI) || fresh(Via.BLUETOOTH) || fresh(Via.INTERNET)
+    /** The fastest path that reaches this device right now. */
+    val best get() = if (fresh(Via.WIFI)) Via.WIFI else if (fresh(Via.BLUETOOTH)) Via.BLUETOOTH else Via.INTERNET
+}
+
+/**
+ * Runs all the time (foreground service): talks to the other BlueHop devices on the Wi-Fi network and moves the
+ * headphones to this phone when it starts playing, or hands them over when another device asks.
+ */
+class HopService : Service() {
+    private lateinit var prefs: SharedPreferences
+    private lateinit var bt: BtControl
+    private lateinit var audio: AudioManager
+    private var socket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val ticker = Executors.newSingleThreadScheduledExecutor()
+    private val flows = Executors.newCachedThreadPool()
+    private val peers = ConcurrentHashMap<String, Peer>()
+    private val pending = ConcurrentHashMap<String, LinkedBlockingQueue<String>>()
+    private val seen = LinkedHashSet<String>()
+    private val seq = AtomicLong(System.currentTimeMillis())
+    private val working = AtomicBoolean(false)
+    @Volatile private var key = ByteArray(0)
+    lateinit var relay: Relay; private set
+    lateinit var ble: BleLink; private set
+    @Volatile private var lastRelayHello = 0L
+    @Volatile private var lastBleHello = 0L
+    @Volatile private var local: List<Headset> = emptyList()
+    @Volatile private var lastLoud = 0L
+    @Volatile private var lastQuiet = 0L
+    @Volatile private var lostAt = 0L
+    private val handledWants = HashMap<String, String?>()
+    @Volatile private var suppressUntil = 0L
+    @Volatile private var lastFreeTry = 0L
+    @Volatile private var busyFor: Pair<String, Long> = "" to 0L
+    @Volatile private var inCall = false
+    @Volatile var status = "Starting…"; private set
+    private val loud = BooleanArray(6)
+    private var loudIdx = 0
+    private var ticks = 0
+
+    val selfId get() = prefs.getString("id", "")!!
+    val playingHere get() = SystemClock.elapsedRealtime() - lastLoud < 3000
+    val busy get() = working.get()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = prefs(this)
+        if (prefs.getString("id", "").isNullOrEmpty()) prefs.edit().putString("id", java.util.UUID.randomUUID().toString().replace("-", "").take(12)).apply()
+        key = Proto.keyFor(prefs.getString("code", "")!!)
+        bt = BtControl(this).also { it.bind() }
+        audio = getSystemService(AUDIO_SERVICE) as AudioManager
+        createChannels()
+        startForeground(1, statusNotification())
+        multicastLock = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+            .createMulticastLock("bluehop").apply { setReferenceCounted(false); acquire() }
+        registerReceiver(btReceiver, IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED")
+            addAction("android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED")
+        })
+        if (prefs.getBoolean("btOffForHandoff", false)) { bt.setEnabled(true); prefs.edit().putBoolean("btOffForHandoff", false).apply() }
+        Thread(::receiveLoop, "bluehop-rx").start()
+        relay = Relay({ deliver(it, Via.INTERNET, null) }, {
+            // Relay just connected: say hello through it now rather than at the next 30 s interval.
+            if (relay.state == "Online") { lastRelayHello = 0L; flows.execute { sendHello(true) } }
+            listener?.invoke()
+        })
+        ble = BleLink(this, selfId, { deliver(it, Via.BLUETOOTH, null) }, { listener?.invoke() })
+        applyPaths()
+        instance = this // only now: the screens read relay/ble state through it
+        ticker.scheduleWithFixedDelay({ runCatching { tick() }.onFailure { Log.w(TAG, "tick", it) } }, 0, 300, TimeUnit.MILLISECONDS)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_REQUEST -> flows.execute { request(force = true, call = false) }
+            ACTION_RELEASE -> flows.execute { selected()?.let { if (it.connected) release(it.mac, null) } }
+            ACTION_GIVE -> intent.getStringExtra("mac")?.let { mac -> flows.execute { give(mac) } }
+            ACTION_CODE -> { key = Proto.keyFor(prefs.getString("code", "")!!); peers.clear(); applyPaths(); sendHello(true) }
+            ACTION_PATHS -> applyPaths()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        instance = null
+        ticker.shutdownNow(); flows.shutdownNow()
+        runCatching { unregisterReceiver(btReceiver) }
+        socket?.close(); multicastLock?.release(); bt.close(); relay.stop(); ble.stop()
+        super.onDestroy()
+    }
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, 0)
+                if (st == BluetoothAdapter.STATE_ON) { bt.bind(); ble.restart() }
+                if (st == BluetoothAdapter.STATE_OFF) ble.restart() // shows "Bluetooth is off"
+            }
+            ticker.schedule({ refresh() }, 700, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    // ---------- state ----------
+
+    fun localHeadsets() = local
+    fun peers() = peers.values.filter { it.online && it.name.isNotEmpty() }
+
+    /** Pair code or Bluetooth / internet switches changed. */
+    private fun applyPaths() {
+        val code = prefs.getString("code", "")!!
+        val server = prefs.getString("relayServer", null) ?: DEFAULT_RELAY
+        relay.configure(if (code.isNotEmpty() && prefs.getBoolean("useInternet", true)) server else null, code)
+        ble.configure(code.isNotEmpty() && prefs.getBoolean("useBluetooth", true), code)
+    }
+
+    fun selected(): Headset? {
+        val l = local
+        val mac = prefs.getString("headset", null)
+        return l.firstOrNull { it.mac == mac }
+            ?: l.firstOrNull { h -> peers().any { h.mac in it.headsets } }
+            ?: l.firstOrNull()
+    }
+
+    private fun ownerOf(mac: String) = peers().firstOrNull { it.has(mac) }
+
+    private fun refresh() {
+        val now = bt.list()
+        val changed = now != local
+        local = now
+        if (changed) sendHello(true)
+        updateStatus()
+    }
+
+    private fun updateStatus() {
+        val h = selected()
+        val st = when {
+            !bt.enabled && prefs.getBoolean("btOffForHandoff", false) -> "Handing headphones over…"
+            h == null -> "Pair your headphones with this phone first"
+            h.connected -> "${h.name}: connected here"
+            else -> ownerOf(h.mac)?.let { "${h.name}: on ${it.name}" } ?: "${h.name}: not connected"
+        }
+        if (st != status) {
+            status = st
+            getSystemService(NotificationManager::class.java).notify(1, statusNotification())
+            HopTile.refresh(this)
+        }
+        listener?.invoke()
+    }
+
+    private fun tick() {
+        ticks++
+        loud[loudIdx++ % loud.size] = audio.isMusicActive
+        val sustained = loud.count { it } >= 5
+        if (sustained) lastLoud = SystemClock.elapsedRealtime() else lastQuiet = SystemClock.elapsedRealtime()
+        if (ticks % 3 == 1) refresh()
+        if (ticks % 7 == 1) sendHello()
+
+        val mode = audio.mode
+        val callNow = mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+        if (callNow && !inCall && prefs.getBoolean("auto", true)) {
+            Log.i(TAG, "call: asking for headphones")
+            selected()?.let { if (!it.connected) flows.execute { request(force = true, call = true) } }
+        }
+        inCall = callNow
+        if (sustained) autoSwitch()
+    }
+
+    private fun autoSwitch() {
+        val now = SystemClock.elapsedRealtime()
+        if (!prefs.getBoolean("auto", true) || working.get() || now < suppressUntil) return
+        val h = selected() ?: return
+        if (h.connected) return
+        val owner = ownerOf(h.mac)
+        if (owner == null) {
+            // Nobody has them (away, in the case, or just back in range): a gentle connect try, never a Bluetooth restart.
+            if (now - lastFreeTry < FREE_RETRY_MS) return
+            lastFreeTry = now
+        } else if (lostAt > lastQuiet) {
+            // We gave them away and our sound never stopped: don't pull them straight back. Sound that starts
+            // again after a pause is a new reason, and takes them.
+            return
+        }
+        Log.i(TAG, "auto: playing here, taking ${h.name}")
+        // Like AirPods: the device that starts playing gets the headphones, even from one that's playing too.
+        flows.execute { request(force = owner != null, call = false, auto = true) }
+    }
+
+    // ---------- handoff ----------
+
+    fun request(force: Boolean, call: Boolean, auto: Boolean = false) {
+        val h = selected() ?: run { alert("No headphones", "Pair your headphones with this phone in Bluetooth settings first.", null); return }
+        if (!working.compareAndSet(false, true)) return
+        try {
+            if (h.connected) {
+                broadcast(JSONObject().put("type", "want").put("h", h.mac).put("connected", true).put("force", force).put("id", newId()))
+                return
+            }
+            val owners = peers().filter { it.has(h.mac) }
+            var released = false
+            for (o in owners) {
+                val id = newId()
+                val q = LinkedBlockingQueue<String>()
+                pending[id] = q
+                setStatus("Asking ${o.name} for ${h.name}…")
+                var reply: String? = null
+                for (i in 0 until 3) {
+                    send(JSONObject().put("type", "want").put("h", h.mac).put("force", force).put("call", call).put("auto", auto).put("id", id), o)
+                    // Over the internet relay a reply takes a second or two longer.
+                    val wait = if (o.best == Via.INTERNET) (if (i == 2) 8000L else 2500L) else (if (i == 2) 6000L else 700L)
+                    reply = q.poll(wait, TimeUnit.MILLISECONDS)
+                    if (reply != null) break
+                }
+                pending.remove(id)
+                if (reply == "released") released = true
+                if (reply == "busy") {
+                    busyFor = h.mac to SystemClock.elapsedRealtime()
+                    if (auto || call) alert("${o.name} is on a call", "${h.name} stay there until it ends. Tap to take them now.", requestIntent(), quiet = call)
+                    else alert("${h.name} are playing on ${o.name}", "Tap to move them here anyway.", requestIntent())
+                    return
+                }
+            }
+            // Restarting Bluetooth also drops a watch or car for a few seconds, so only do it when we know the headphones
+            // are nearby and free (another device just let go of them) or the user asked for them by hand.
+            val mayRestart = released || (force && !call && !auto)
+            setStatus("Connecting ${h.name}…")
+            if (connectLocal(h.mac, mayRestart)) { if (!auto && !call) alert("${h.name} connected", "Audio now plays on this phone.", null, quiet = true) }
+            else if (mayRestart) alert("Tap to connect ${h.name}", "Your phone wouldn't connect them by itself. Tap to open Bluetooth settings.",
+                PendingIntent.getActivity(this, 3, Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE))
+        } catch (e: Exception) {
+            Log.w(TAG, "request", e)
+        } finally {
+            working.set(false)
+            refresh()
+        }
+    }
+
+    private fun waitFor(ms: Long, cond: () -> Boolean): Boolean {
+        val end = SystemClock.elapsedRealtime() + ms
+        while (SystemClock.elapsedRealtime() < end) {
+            if (cond()) return true
+            Thread.sleep(300)
+        }
+        return cond()
+    }
+
+    private fun connectLocal(mac: String, mayRestart: Boolean): Boolean {
+        if (bt.isConnected(mac)) return true
+        if (bt.tryConnect(mac) && waitFor(5000) { bt.isConnected(mac) }) return true
+        if (!mayRestart) { Log.i(TAG, "connect: gentle try failed, not restarting Bluetooth"); return false }
+        // Restart Bluetooth: on the way back up the phone reconnects its headphones by itself.
+        Log.i(TAG, "connect: restarting Bluetooth")
+        if (!bt.setEnabled(false)) return false
+        waitFor(5000) { !bt.enabled }
+        bt.setEnabled(true)
+        return waitFor(12000) { bt.enabled && bt.isConnected(mac) }
+    }
+
+    private fun pauseMedia() {
+        for (a in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+            audio.dispatchMediaKeyEvent(KeyEvent(a, KeyEvent.KEYCODE_MEDIA_PAUSE))
+    }
+
+    /** Let go of the headphones. [to] is the device taking them (we wait for it before turning Bluetooth back on). */
+    private fun release(mac: String, to: Peer?): Boolean {
+        suppressUntil = SystemClock.elapsedRealtime() + 15_000
+        pauseMedia()
+        if (bt.tryDisconnect(mac) && waitFor(3000) { !bt.isConnected(mac) }) return true
+        // No permission to disconnect just the headphones: turn Bluetooth off until the other device has them.
+        Log.i(TAG, "release: turning Bluetooth off for the handoff")
+        if (!bt.setEnabled(false)) return false
+        prefs.edit().putBoolean("btOffForHandoff", true).apply()
+        waitFor(5000) { !bt.enabled }
+        flows.execute {
+            if (to != null) waitFor(15_000) { to.has(mac) } else Thread.sleep(8000)
+            Thread.sleep(1500) // let the other device settle its audio link first
+            bt.setEnabled(true)
+            prefs.edit().putBoolean("btOffForHandoff", false).apply()
+        }
+        return true
+    }
+
+    private fun give(mac: String) {
+        release(mac, null)
+        broadcast(JSONObject().put("type", "freed").put("h", mac))
+    }
+
+    private fun onWant(m: JSONObject, p: Peer) {
+        val mac = m.optString("h").uppercase()
+        val reqId = m.optString("id")
+        val force = m.optBoolean("force"); val call = m.optBoolean("call")
+        // The asker repeats a request until it hears back: handle it once, and just answer the repeats.
+        synchronized(handledWants) {
+            if (handledWants.containsKey(reqId)) {
+                handledWants[reqId]?.let { send(JSONObject().put("type", it).put("h", mac).put("id", reqId), p) }
+                return
+            }
+            if (handledWants.size > 200) handledWants.clear()
+            handledWants[reqId] = null
+        }
+        fun answered(a: String) = synchronized(handledWants) { handledWants[reqId] = a }
+        val mine = local.firstOrNull { it.mac == mac }
+        if (mine == null || !mine.connected) {
+            answered("released")
+            send(JSONObject().put("type", "released").put("h", mac).put("id", reqId), p)
+            return
+        }
+        val auto = m.optBoolean("auto")
+        val byHand = force && !call && !auto
+        // A call here comes first: an automatic switch or the other device's own call doesn't take the headphones,
+        // only a tap on the other device does.
+        if (inCall && !byHand) {
+            Log.i(TAG, "${p.name} wants ${mine.name} but there's a call here")
+            if (!m.optBoolean("connected")) answered("busy")
+            if (!m.optBoolean("connected")) send(JSONObject().put("type", "busy").put("h", mac).put("id", reqId), p)
+            return
+        }
+        if (m.optBoolean("connected")) { pauseMedia(); suppressUntil = SystemClock.elapsedRealtime() + 10_000; return }
+        if (playingHere && !force && !call) {
+            answered("busy")
+            send(JSONObject().put("type", "busy").put("h", mac).put("id", reqId), p)
+            alert("${p.name} wants ${mine.name}", "Tap to give them away.", PendingIntent.getService(this, 2,
+                Intent(this, HopService::class.java).setAction(ACTION_GIVE).putExtra("mac", mac), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+            return
+        }
+        Log.i(TAG, "releasing ${mine.name} to ${p.name}")
+        setStatus("Moving ${mine.name} to ${p.name}…")
+        pauseMedia()
+        if (bt.tryDisconnect(mac) && waitFor(3000) { !bt.isConnected(mac) }) {
+            answered("released")
+            send(JSONObject().put("type", "released").put("h", mac).put("id", reqId), p)
+        } else {
+            // Answer before Bluetooth goes off, so the asker starts connecting right away.
+            answered("released")
+            send(JSONObject().put("type", "released").put("h", mac).put("id", reqId), p)
+            release(mac, p)
+        }
+        lostAt = SystemClock.elapsedRealtime()
+        alert("${mine.name} moved to ${p.name}", "Playback here was paused. Tap to take them back.", requestIntent(), quiet = true)
+    }
+
+    // ---------- network ----------
+
+    private fun newId() = java.util.UUID.randomUUID().toString().replace("-", "")
+
+    private fun pack(m: JSONObject) =
+        Proto.encode(key, m.put("v", 1).put("from", selfId).put("seq", seq.incrementAndGet()).put("ts", System.currentTimeMillis()).toString())
+
+    private fun sendRaw(bytes: ByteArray, to: InetAddress) {
+        runCatching { socket?.send(DatagramPacket(bytes, bytes.size, to, Proto.PORT)) }
+    }
+
+    private fun lanBroadcast(packet: String) {
+        val b = packet.toByteArray()
+        flows.execute {
+            val targets = mutableSetOf<InetAddress>(InetAddress.getByName("255.255.255.255"))
+            runCatching {
+                for (ni in NetworkInterface.getNetworkInterfaces()) {
+                    if (!ni.isUp || ni.isLoopback) continue
+                    ni.interfaceAddresses.mapNotNullTo(targets) { it.broadcast }
+                }
+            }
+            targets.forEach { sendRaw(b, it) }
+        }
+    }
+
+    /** To one device, on every path that reaches it (the receiver drops the copies). */
+    fun send(m: JSONObject, to: Peer) {
+        val p = pack(m.put("to", to.id))
+        val lan = to.lan
+        if (lan != null && to.fresh(Via.WIFI)) { val b = p.toByteArray(); flows.execute { sendRaw(b, lan) } } else lanBroadcast(p)
+        ble.send(to.id, p)
+        relay.publish(p)
+    }
+
+    /** To everyone, on every path. */
+    fun broadcast(m: JSONObject) {
+        val p = pack(m)
+        lanBroadcast(p)
+        ble.sendAll(p)
+        relay.publish(p)
+    }
+
+    /** Wi-Fi gets every hello; Bluetooth every 5 s; the relay every 30 s (it allows only a few messages a minute). */
+    private fun sendHello(changed: Boolean = false) {
+        if (socket == null) return
+        val hs = JSONArray()
+        local.forEach { hs.put(JSONObject().put("h", it.mac).put("n", it.name).put("c", it.connected)) }
+        val p = pack(JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere).put("call", inCall).put("hs", hs))
+        lanBroadcast(p)
+        val now = SystemClock.elapsedRealtime()
+        if (changed || now - lastBleHello > 5000) { lastBleHello = now; ble.sendAll(p) }
+        if (((changed && relay.hasSpare) || now - lastRelayHello > 30_000) && relay.publish(p)) lastRelayHello = now
+    }
+
+    private fun receiveLoop() {
+        val s = runCatching {
+            DatagramSocket(null).apply { reuseAddress = true; broadcast = true; bind(InetSocketAddress(Proto.PORT)) }
+        }.getOrElse { Log.e(TAG, "bind", it); setStatus("Network port busy — restart the phone"); return }
+        socket = s
+        val buf = ByteArray(8192)
+        while (!s.isClosed) {
+            val pkt = DatagramPacket(buf, buf.size)
+            try { s.receive(pkt) } catch (e: Exception) { if (s.isClosed) return else continue }
+            deliver(String(pkt.data, 0, pkt.length), Via.WIFI, pkt.address)
+        }
+    }
+
+    /** Check, de-duplicate and handle a packet from any path. */
+    private fun deliver(packet: String, via: Via, from: InetAddress?) {
+        runCatching {
+            val json = Proto.decode(key, packet) ?: return
+            val m = JSONObject(json)
+            val id = m.optString("from")
+            if (id.isEmpty() || id == selfId) return
+            if (m.has("to") && m.optString("to") != selfId) return
+            if (Math.abs(System.currentTimeMillis() - m.optLong("ts")) > 120_000) return
+            val p = peers.getOrPut(id) { Peer(id) }
+            val now = SystemClock.elapsedRealtime()
+            when (via) {
+                Via.WIFI -> { p.lastWifi = now; p.lan = from }
+                Via.BLUETOOTH -> p.lastBluetooth = now
+                Via.INTERNET -> p.lastInternet = now
+            }
+            // A copy that came by another path only tells us that path works.
+            val dedupe = id + ":" + m.optLong("seq")
+            synchronized(seen) {
+                if (!seen.add(dedupe)) return
+                if (seen.size > 4000) seen.remove(seen.first())
+            }
+            handle(m, p, via)
+        }.onFailure { Log.w(TAG, "recv", it) }
+    }
+
+    private fun handle(m: JSONObject, p: Peer, via: Via) {
+        when (m.optString("type")) {
+            "hello" -> {
+                val isNew = p.name.isEmpty()
+                p.name = m.optString("name", "Device")
+                p.plat = m.optString("plat")
+                p.playing = m.optBoolean("playing")
+                val arr = m.optJSONArray("hs") ?: JSONArray()
+                p.headsets = (0 until arr.length()).associate {
+                    val o = arr.getJSONObject(it)
+                    o.optString("h").uppercase() to (o.optString("n") to o.optBoolean("c"))
+                }
+                if (isNew) { Log.i(TAG, "peer ${p.name} (${p.plat}) via $via"); sendHello(true) }
+                updateStatus()
+            }
+            "want" -> flows.execute { onWant(m, p) }
+            "freed" -> {
+                val (mac, at) = busyFor
+                if (mac == m.optString("h").uppercase() && SystemClock.elapsedRealtime() - at < 120_000) {
+                    busyFor = "" to 0L
+                    flows.execute { request(force = true, call = false) }
+                }
+            }
+            "released", "busy" -> pending[m.optString("id")]?.offer(m.optString("type"))
+        }
+    }
+
+    // ---------- notifications ----------
+
+    private fun setStatus(s: String) { status = s; listener?.invoke(); HopTile.refresh(this) }
+
+    private fun createChannels() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("status", "Running", NotificationManager.IMPORTANCE_MIN))
+        nm.createNotificationChannel(NotificationChannel("alerts", "Headphone handoffs", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel("info", "Handoff results", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    private fun requestIntent() = PendingIntent.getService(this, 1,
+        Intent(this, HopService::class.java).setAction(ACTION_REQUEST), PendingIntent.FLAG_IMMUTABLE)
+
+    private fun statusNotification(): Notification =
+        Notification.Builder(this, "status")
+            .setSmallIcon(R.drawable.ic_hop)
+            .setContentTitle("BlueHop")
+            .setContentText(status)
+            .setOngoing(true)
+            .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+            .addAction(Notification.Action.Builder(null, "Move here", requestIntent()).build())
+            .build()
+
+    private fun alert(title: String, text: String, tap: PendingIntent?, quiet: Boolean = false) {
+        val n = Notification.Builder(this, if (quiet) "info" else "alerts")
+            .setSmallIcon(R.drawable.ic_hop)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setTimeoutAfter(if (quiet) 6000 else 30_000)
+            .apply { if (tap != null) setContentIntent(tap) }
+            .build()
+        getSystemService(NotificationManager::class.java).notify(2, n)
+    }
+
+    companion object {
+        const val TAG = "BlueHop"
+        /** How often a device playing sound retries headphones that no device has. */
+        const val FREE_RETRY_MS = 15_000L
+        const val ACTION_REQUEST = "dev.bluehop.REQUEST"
+        const val ACTION_RELEASE = "dev.bluehop.RELEASE"
+        const val ACTION_GIVE = "dev.bluehop.GIVE"
+        const val ACTION_CODE = "dev.bluehop.CODE"
+        const val ACTION_PATHS = "dev.bluehop.PATHS"
+        const val DEFAULT_RELAY = "https://ntfy.sh"
+        @Volatile var instance: HopService? = null
+        @Volatile var listener: (() -> Unit)? = null
+
+        fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("bluehop", MODE_PRIVATE)
+
+        fun deviceName(c: Context): String =
+            prefs(c).getString("name", null)?.takeIf { it.isNotBlank() }
+                ?: Settings.Global.getString(c.contentResolver, Settings.Global.DEVICE_NAME)
+                ?: Build.MODEL
+
+        fun start(c: Context, action: String? = null) {
+            val i = Intent(c, HopService::class.java).setAction(action)
+            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+        }
+    }
+}

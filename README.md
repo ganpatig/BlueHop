@@ -1,0 +1,91 @@
+# BlueHop
+
+AirPods-style automatic switching for **any** Bluetooth headphones, across Windows PCs and Android phones.
+
+Start playing something on another device and your headphones move there. The device that had them pauses
+and lets go, and the new one connects. A call coming in on the phone pulls them over too. Headphones without
+multipoint are handed over (disconnect, then connect). Headphones that already have multipoint stay connected
+to both devices, and BlueHop just pauses the other device so the headphones follow the new sound.
+
+## Screenshots
+
+| Windows 11 taskbar flyout | Android (Material You, light / dark / settings / setup) |
+|---|---|
+| <img src="docs/windows-flyout.png" width="300"> | <img src="docs/android.png" width="560"> |
+
+## How it works
+
+Every device runs BlueHop, and the devices reach each other three ways at once, using whichever works:
+
+| Path | When it's used | Speed |
+|---|---|---|
+| **Same Wi-Fi / network** | Devices on one network (UDP port 47810) | Fastest |
+| **Bluetooth LE between your devices** | No shared network but the devices are near each other (e.g. a train, a plane, café Wi-Fi that blocks devices) | Fast |
+| **Internet relay** | Different networks, phone on mobile data, anywhere with internet | About 1 s extra |
+
+Every message is signed with your **pair code** (HMAC-SHA256), so other people's BlueHop devices are ignored. A
+message goes out on every available path and the receiver drops the copies.
+
+* Bluetooth: each device advertises the BlueHop service with a 4-byte group tag derived from the pair code (only your
+  devices recognise it) and receives messages through a GATT characteristic. Some older PC Bluetooth adapters can
+  only send this way ("Send only" in Settings).
+* Internet: the devices meet on an [ntfy](https://ntfy.sh) topic named from a hash of the pair code. Every message is
+  AES-256-GCM encrypted with a key from the pair code, so the relay only sees ciphertext; messages are sent with
+  `Cache: no` so the server doesn't keep them. The free ntfy.sh server allows a few messages a minute, so status
+  updates go through it every 30 s (handoffs go immediately). Use your own ntfy server by setting `RelayServer` in
+  `%LOCALAPPDATA%\BlueHop\settings.json`. Both extra paths can be switched off in Settings.
+
+| Event | What happens |
+|---|---|
+| Sound plays here for ~1.5 s and the headphones are on another device | That device pauses and lets go, this one connects. It doesn't matter whether the other device is playing: the newest sound wins, like AirPods. The device that lost them shows a quiet "moved to …" notice; tap it to take them back |
+| The other device's sound can't be paused (keeps playing after it lost the headphones) | It doesn't pull them back until its sound stops and starts again (no ping-pong) |
+| A call starts on the phone (ringing or in a call), or on the PC (an app opens the microphone: Teams, Zoom, WhatsApp…) | That device takes the headphones and the other one pauses |
+| A call is already going on one device when something starts on the other (a second call, a video) | The ongoing call keeps the headphones. The other device shows a quiet "is on a call" notice; tapping it takes them anyway |
+| Tray-icon click / "Headphones here" Quick Settings tile | Take them now |
+
+* **Windows** connects and disconnects headphones the same way the Connect/Disconnect buttons in Windows Settings
+  do (the Bluetooth audio driver's one-shot reconnect/disconnect property). Some drivers ignore that request; Intel's
+  Bluetooth audio offload, for one, accepts the disconnect but does nothing. When the link hasn't changed after 2–3 s,
+  BlueHop switches the device's audio services (A2DP, and hands-free if the device has it) off, which drops the link,
+  and back on to connect it again. It remembers what it switched off (`%LOCALAPPDATA%\BlueHop\services-off.txt`), so
+  the next connect turns them back on even after a restart. It pauses playback through Windows' media controls first.
+* **Android** has no public API for this. BlueHop first tries the phone's hidden profile connect/disconnect
+  (works on many phones up to Android 12). If that's blocked, it briefly **restarts Bluetooth**: switching Bluetooth
+  off releases the headphones, and switching it back on makes the phone reconnect them. A smartwatch or car
+  connected to the phone drops for a few seconds when that happens. The restart is used only when another device
+  has just let go of the headphones or you tapped *Use on this phone*. While you're playing on the phone speaker and
+  the headphones are away, BlueHop only makes a gentle connect try every 15 s and never restarts Bluetooth. Only apps targeting Android 12L (SDK 32) are
+  still allowed to toggle Bluetooth, so the APK is sideload-only (Google Play requires a newer target).
+
+## Install
+
+**Windows:** download `BlueHop-Windows-0.4.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+[.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
+shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
+*Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
+corner: click the headphones icon for the flyout, right-click for a quick menu.
+
+**Android:** install `BlueHop-0.4.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
+
+The headphones must be paired with every device (once, in normal Bluetooth settings). The devices don't need to share
+a network: nearby devices also talk over Bluetooth, and any devices with internet talk through the relay.
+
+## Limits
+
+* Switching takes about 2–5 s (one device disconnects, the other connects). With multipoint headphones it's instant.
+* iPhone/iPad can't take part: iOS gives apps no control over Bluetooth connections.
+* Detecting sound on Windows uses the default output's level, so a long notification sound can count as playback.
+  Turn off "Switch automatically" in the tray menu to switch only by hand.
+
+## Build
+
+* Windows (WPF, Fluent theme): `cd windows && dotnet publish -c Release -r win-x64 -o ../dist/BlueHop-Windows`
+  (a folder, not single-file: WPF's DirectWrite part can't load from a single-file bundle)
+  * `BlueHop.exe --list | --connect <name|MAC> | --disconnect <name|MAC>`: test the Bluetooth control from a console.
+* Android (Jetpack Compose, Material 3): `cd android && ./gradlew assembleDebug :app:testDebugUnitTest`.
+  `adb shell am start -n dev.bluehop/.MainActivity --ez demo true` shows sample data for screenshots.
+* Android unit tests check the packet format
+  against a vector produced by `BlueHop.exe --vector`.
+
+Logs: `%LOCALAPPDATA%\BlueHop\bluehop.log` on Windows, `adb logcat -s BlueHop` on Android.
