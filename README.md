@@ -33,7 +33,7 @@ message goes out on every available path and the receiver drops the copies.
   AES-256-GCM encrypted with a key from the pair code, so the relay only sees ciphertext; messages are sent with
   `Cache: no` so the server doesn't keep them. The free ntfy.sh server allows a few messages a minute, so status
   updates go through it every 30 s (handoffs go immediately). Use your own ntfy server by setting `RelayServer` in
-  `%LOCALAPPDATA%\BlueHop\settings.json`. Both extra paths can be switched off in Settings.
+  `%LOCALAPPDATA%\BlueHop\settings.json`. Each of the three ways (Wi-Fi, Bluetooth, internet) can be switched off in Settings; at least one stays on.
 
 | Event | What happens |
 |---|---|
@@ -59,13 +59,13 @@ message goes out on every available path and the receiver drops the copies.
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.4.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.4.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.4.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.4.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
 
 The headphones must be paired with every device (once, in normal Bluetooth settings). The devices don't need to share

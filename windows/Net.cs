@@ -116,7 +116,8 @@ public sealed class Net : IDisposable
         m["to"] = to.Id;
         var p = Pack(m);
         var bytes = Encoding.UTF8.GetBytes(p);
-        if (to.Lan is { } ep && to.Fresh(Via.Wifi)) try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
+        if (!s.UseWifi) { }
+        else if (to.Lan is { } ep && to.Fresh(Via.Wifi)) try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
         else LanBroadcast(p);
         Ble.Send(to.Id, p);
         Relay.Publish(p);
@@ -124,6 +125,7 @@ public sealed class Net : IDisposable
 
     void LanBroadcast(string packet)
     {
+        if (!s.UseWifi) return;
         var bytes = Encoding.UTF8.GetBytes(packet);
         foreach (var addr in BroadcastAddresses())
             try { udp.Send(bytes, bytes.Length, new IPEndPoint(addr, Port)); } catch { }
@@ -155,7 +157,7 @@ public sealed class Net : IDisposable
             try { r = await udp.ReceiveAsync(); }
             catch (ObjectDisposedException) { return; }
             catch { continue; }
-            Deliver(Encoding.UTF8.GetString(r.Buffer), Via.Wifi, r.RemoteEndPoint);
+            if (s.UseWifi) Deliver(Encoding.UTF8.GetString(r.Buffer), Via.Wifi, r.RemoteEndPoint);
         }
     }
 

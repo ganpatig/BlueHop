@@ -34,6 +34,7 @@ class Actions(
     val disconnect: () -> Unit,
     val selectHeadset: (String) -> Unit,
     val setAuto: (Boolean) -> Unit,
+    val setWifi: (Boolean) -> Unit,
     val setBluetooth: (Boolean) -> Unit,
     val setInternet: (Boolean) -> Unit,
     val saveCode: (String) -> Unit,
@@ -311,18 +312,23 @@ fun SettingsScreen(s: UiState, a: Actions, version: String) {
             if (a.addTile != null) Setting(Icons.Rounded.Dashboard, "Add Quick Settings tile", "One tap to bring your headphones here", onClick = a.addTile)
 
             Group("How your devices reach each other")
-            Setting(Icons.Rounded.Wifi, "Same Wi-Fi or network", "Always on. The fastest way, used whenever your devices share a network.", onClick = null) {
-                Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+            // At least one way has to stay on, or the devices can't reach each other at all.
+            val onCount = listOf(s.useWifi, s.useBluetooth, s.useInternet).count { it }
+            fun canSet(cur: Boolean, to: Boolean) = to || !cur || onCount > 1
+            Setting(Icons.Rounded.Wifi, "Same Wi-Fi or network", "The fastest way, used whenever your devices share a network." +
+                if (onCount == 1) " Keep at least one way on." else "",
+                onClick = { if (canSet(s.useWifi, !s.useWifi)) a.setWifi(!s.useWifi) }) {
+                Switch(checked = s.useWifi, onCheckedChange = { if (canSet(s.useWifi, it)) a.setWifi(it) })
             }
             Setting(Icons.Rounded.Bluetooth, "Bluetooth between your devices", "Nearby devices talk directly when there's no shared network. " +
                 when (s.bluetoothState) { "On" -> "Working."; "Off" -> ""; "Send only" -> "This phone can send but not receive this way."; else -> s.bluetoothState + "." },
-                onClick = { a.setBluetooth(!s.useBluetooth) }) {
-                Switch(checked = s.useBluetooth, onCheckedChange = a.setBluetooth)
+                onClick = { if (canSet(s.useBluetooth, !s.useBluetooth)) a.setBluetooth(!s.useBluetooth) }) {
+                Switch(checked = s.useBluetooth, onCheckedChange = { if (canSet(s.useBluetooth, it)) a.setBluetooth(it) })
             }
             Setting(Icons.Rounded.Public, "Internet relay", "Reach your devices on any network or mobile data, end-to-end encrypted. " +
                 when (s.internetState) { "Online" -> "Connected."; "Off" -> ""; "Connecting" -> "Connecting…"; else -> "No internet right now." },
-                onClick = { a.setInternet(!s.useInternet) }) {
-                Switch(checked = s.useInternet, onCheckedChange = a.setInternet)
+                onClick = { if (canSet(s.useInternet, !s.useInternet)) a.setInternet(!s.useInternet) }) {
+                Switch(checked = s.useInternet, onCheckedChange = { if (canSet(s.useInternet, it)) a.setInternet(it) })
             }
 
             Group("System")

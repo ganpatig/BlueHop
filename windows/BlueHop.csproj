@@ -14,7 +14,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>BlueHop</AssemblyName>
     <RootNamespace>BlueHop</RootNamespace>
-    <Version>0.4.0</Version>
+    <Version>0.4.1</Version>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>

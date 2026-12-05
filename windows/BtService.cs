@@ -44,6 +44,9 @@ public static class BtService
         finally { CloseHandle(radio); }
     }
 
+    /// <summary>The paired device's name, from Windows' Bluetooth record.</summary>
+    public static string? Name(string mac) => WithDevice<string?>(mac, (_, info) => string.IsNullOrWhiteSpace(info.szName) ? null : info.szName, null);
+
     /// <summary>The services Windows has switched on for the device.</summary>
     public static Guid[] Installed(string mac) => WithDevice(mac, (radio, info) =>
     {

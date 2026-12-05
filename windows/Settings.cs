@@ -12,6 +12,7 @@ public sealed class Settings
     public bool Auto { get; set; } = true;
     public bool FirewallAsked { get; set; }
     /// <summary>Talk to nearby devices directly over Bluetooth LE when there's no shared network.</summary>
+    public bool UseWifi { get; set; } = true;
     public bool UseBluetooth { get; set; } = true;
     /// <summary>Talk through the encrypted internet relay when devices are on different networks.</summary>
     public bool UseInternet { get; set; } = true;

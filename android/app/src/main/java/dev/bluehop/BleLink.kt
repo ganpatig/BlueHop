@@ -46,7 +46,10 @@ class BleLink(private val ctx: Context, private val selfId: String, private val 
     @Volatile private var tag = ByteArray(4)
     private val selfHash = hashOf(selfId)
     private var server: BluetoothGattServer? = null
-    private val nearby = ConcurrentHashMap<String, Pair<String, Long>>() // device hash -> (address, seen)
+    // device hash -> every address it was heard from lately (a PC can advertise from two), with when
+    private val nearby = ConcurrentHashMap<String, ConcurrentHashMap<String, Pair<BluetoothDevice, Long>>>()
+    private val lastGood = ConcurrentHashMap<String, String>()    // device hash -> address that worked last
+    private val failedUntil = ConcurrentHashMap<String, Long>()   // device hash -> skip until
     private val links = ConcurrentHashMap<String, Link>()
     private val partial = ConcurrentHashMap<String, Array<ByteArray?>>()
     private val prepared = ConcurrentHashMap<String, ByteArrayOutputStream>()
@@ -130,54 +133,91 @@ class BleLink(private val ctx: Context, private val selfId: String, private val 
             if (d.size < 8 || !d.copyOfRange(0, 4).contentEquals(tag)) return
             val dev = hex(d.copyOfRange(4, 8))
             if (dev == hex(selfHash)) return
-            nearby[dev] = r.device.address to SystemClock.elapsedRealtime()
+            val addrs = nearby.getOrPut(dev) { ConcurrentHashMap() }
+            if (addrs.isEmpty()) Log.i(TAG, "ble: heard device $dev (${r.rssi} dBm)")
+            // Keep the BluetoothDevice from the scan: it carries the address type (random vs public).
+            addrs[r.device.address] = r.device to SystemClock.elapsedRealtime()
         }
+        override fun onScanFailed(errorCode: Int) { Log.i(TAG, "ble scan failed $errorCode") }
     }
 
-    fun isNearby(peerId: String) = nearby[hex(hashOf(peerId))]?.let { SystemClock.elapsedRealtime() - it.second < 30_000 } == true
+    /** Addresses heard in the last 30 s for a device, the one that worked last first. */
+    private fun addresses(dev: String): List<BluetoothDevice> {
+        val now = SystemClock.elapsedRealtime()
+        val m = nearby[dev] ?: return emptyList()
+        m.entries.removeIf { now - it.value.second > 30_000 }
+        val good = lastGood[dev]
+        return m.values.sortedByDescending { if (it.first.address == good) Long.MAX_VALUE else it.second }.map { it.first }
+    }
 
-    private fun fresh() = nearby.values.filter { SystemClock.elapsedRealtime() - it.second < 30_000 }.map { it.first }
+    fun isNearby(peerId: String) = addresses(hex(hashOf(peerId))).isNotEmpty()
 
-    fun sendAll(packet: String) { if (enabled) fresh().forEach { a -> io.execute { write(a, packet) } } }
+    fun sendAll(packet: String) {
+        if (!enabled) return
+        val now = SystemClock.elapsedRealtime()
+        nearby.keys.filter { addresses(it).isNotEmpty() }.forEach { d -> io.execute { write(d, packet, now) } }
+    }
 
     fun send(peerId: String, packet: String) {
         if (!enabled) return
-        val n = nearby[hex(hashOf(peerId))] ?: return
-        if (SystemClock.elapsedRealtime() - n.second < 30_000) io.execute { write(n.first, packet) }
+        val d = hex(hashOf(peerId))
+        val now = SystemClock.elapsedRealtime()
+        if (addresses(d).isNotEmpty()) io.execute { write(d, packet, now) }
     }
 
     // ---------- client (sending) ----------
 
-    private fun write(address: String, packet: String) {
-        val link = link(address) ?: return
+    /**
+     * One message to one device. Writes run one at a time, so a message that waited too long behind a slow connect is
+     * dropped (it also went by Wi-Fi / internet, and hellos repeat), and a device that didn't answer is skipped for
+     * 10 s, so failing connects never pile up.
+     */
+    private fun write(dev: String, packet: String, queuedAt: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - queuedAt > 8_000 || now < (failedUntil[dev] ?: 0)) return
+        var tries = 0
+        for (d in addresses(dev)) {
+            if (tries++ >= 3 || SystemClock.elapsedRealtime() - queuedAt > 8_000) break
+            if (writeTo(d, packet)) { lastGood[dev] = d.address; failedUntil.remove(dev); return }
+            drop(d.address)
+        }
+        failedUntil[dev] = SystemClock.elapsedRealtime() + 10_000
+    }
+
+    private fun writeTo(device: BluetoothDevice, packet: String): Boolean {
+        val address = device.address
+        val link = link(device) ?: return false
         val data = packet.toByteArray()
         val per = link.chunk
         val count = (data.size + per - 1) / per
-        if (count > 255) return
+        if (count > 255) return true
         val id = msgId.incrementAndGet() and 0xFFFF
         for (i in 0 until count) {
             val part = data.copyOfRange(i * per, minOf(data.size, (i + 1) * per))
             val chunk = byteArrayOf(id.toByte(), (id shr 8).toByte(), i.toByte(), count.toByte()) + part
             link.written = CountDownLatch(1); link.writeOk = false
-            val ch = link.ch ?: return drop(address)
+            val ch = link.ch ?: return false
             val started = if (Build.VERSION.SDK_INT >= 33) {
                 link.gatt.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == 0
             } else {
                 @Suppress("DEPRECATION")
                 run { ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT; ch.value = chunk; link.gatt.writeCharacteristic(ch) }
             }
-            if (!started || !link.written.await(3, TimeUnit.SECONDS) || !link.writeOk) return drop(address)
+            if (!started || !link.written.await(3, TimeUnit.SECONDS) || !link.writeOk) {
+                Log.i(TAG, "ble write $address failed"); return false
+            }
         }
         link.lastUse = SystemClock.elapsedRealtime()
         // Close links nobody used for a while.
         links.entries.filter { SystemClock.elapsedRealtime() - it.value.lastUse > 60_000 }.forEach { drop(it.key) }
+        return true
     }
 
     private fun drop(address: String) { links.remove(address)?.let { runCatching { it.gatt.close() } } }
 
-    private fun link(address: String): Link? {
+    private fun link(dev: BluetoothDevice): Link? {
+        val address = dev.address
         links[address]?.let { if (!it.dead) return it else drop(address) }
-        val dev = manager.adapter?.getRemoteDevice(address) ?: return null
         var link: Link? = null
         val gatt = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -197,9 +237,12 @@ class BleLink(private val ctx: Context, private val selfId: String, private val 
         }, BluetoothDevice.TRANSPORT_LE) ?: return null
         link = Link(gatt)
         val l = link
-        if (!l.connected.await(6, TimeUnit.SECONDS) || l.dead) { runCatching { gatt.close() }; return null }
+        if (!l.connected.await(6, TimeUnit.SECONDS) || l.dead) { Log.i(TAG, "ble link $address: no connection"); runCatching { gatt.close() }; return null }
         if (gatt.requestMtu(247)) l.mtu.await(2, TimeUnit.SECONDS)
-        if (!gatt.discoverServices() || !l.services.await(5, TimeUnit.SECONDS) || l.ch == null) { runCatching { gatt.close() }; return null }
+        if (!gatt.discoverServices() || !l.services.await(5, TimeUnit.SECONDS) || l.ch == null) {
+            Log.i(TAG, "ble link $address: no BlueHop service"); runCatching { gatt.close() }; return null
+        }
+        Log.i(TAG, "ble link $address: up")
         links[address] = l
         return l
     }

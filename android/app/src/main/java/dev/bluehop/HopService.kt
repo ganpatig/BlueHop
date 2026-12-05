@@ -69,6 +69,8 @@ class HopService : Service() {
     private lateinit var bt: BtControl
     private lateinit var audio: AudioManager
     private var socket: DatagramSocket? = null
+    /** The Wi-Fi / local network path; off = nothing is sent or taken from the LAN. */
+    @Volatile private var useWifi = true
     private var multicastLock: WifiManager.MulticastLock? = null
     private val ticker = Executors.newSingleThreadScheduledExecutor()
     private val flows = Executors.newCachedThreadPool()
@@ -168,6 +170,7 @@ class HopService : Service() {
 
     /** Pair code or Bluetooth / internet switches changed. */
     private fun applyPaths() {
+        useWifi = prefs.getBoolean("useWifi", true)
         val code = prefs.getString("code", "")!!
         val server = prefs.getString("relayServer", null) ?: DEFAULT_RELAY
         relay.configure(if (code.isNotEmpty() && prefs.getBoolean("useInternet", true)) server else null, code)
@@ -407,6 +410,7 @@ class HopService : Service() {
         Proto.encode(key, m.put("v", 1).put("from", selfId).put("seq", seq.incrementAndGet()).put("ts", System.currentTimeMillis()).toString())
 
     private fun sendRaw(bytes: ByteArray, to: InetAddress) {
+        if (!useWifi) return
         runCatching { socket?.send(DatagramPacket(bytes, bytes.size, to, Proto.PORT)) }
     }
 
@@ -462,7 +466,7 @@ class HopService : Service() {
         while (!s.isClosed) {
             val pkt = DatagramPacket(buf, buf.size)
             try { s.receive(pkt) } catch (e: Exception) { if (s.isClosed) return else continue }
-            deliver(String(pkt.data, 0, pkt.length), Via.WIFI, pkt.address)
+            if (useWifi) deliver(String(pkt.data, 0, pkt.length), Via.WIFI, pkt.address)
         }
     }
 

@@ -29,7 +29,10 @@ public sealed class Ble : IDisposable
     bool enabled;
     GattServiceProvider? provider;
     BluetoothLEAdvertisementWatcher? watcher;
-    readonly ConcurrentDictionary<string, (ulong addr, DateTime seen)> nearby = new();
+    BluetoothLEAdvertisementPublisher? publisher;
+    readonly ConcurrentDictionary<string, (ulong addr, BluetoothAddressType type, DateTime seen)> nearby = new();
+    readonly ConcurrentDictionary<ulong, DateTime> failedUntil = new();
+    readonly ConcurrentDictionary<ulong, DateTime> lastUse = new();
     readonly ConcurrentDictionary<ulong, GattCharacteristic> links = new();
     readonly ConcurrentDictionary<ulong, SemaphoreSlim> locks = new();
     readonly ConcurrentDictionary<string, byte[]?[]> partial = new();
@@ -71,6 +74,7 @@ public sealed class Ble : IDisposable
 
             watcher = new BluetoothLEAdvertisementWatcher { ScanningMode = BluetoothLEScanningMode.Active };
             watcher.Received += OnAdvertisement;
+            watcher.Stopped += OnWatcherStopped;
             watcher.Start();
 
             if (!adapter.IsPeripheralRoleSupported) { SetState("Send only"); return; }
@@ -83,13 +87,21 @@ public sealed class Ble : IDisposable
                 WriteProtectionLevel = GattProtectionLevel.Plain,
             });
             ch.Characteristic.WriteRequested += OnWrite;
-            byte[] serviceData = [.. tag, .. selfHash];
-            provider.StartAdvertising(new GattServiceProviderAdvertisingParameters
+            // The GATT server's own advertisement: flags + 128-bit UUID + 128-bit service data don't fit the 31-byte
+            // packet, so the service data ends up in the scan response, which phones don't always get or filter on.
+            // A second, compact advertisement carries just the service data. It may come from another (random)
+            // address than the GATT server; the phone tries every address it heard for this PC.
+            byte[] sd0 = [.. tag, .. selfHash];
+            provider.StartAdvertising(new GattServiceProviderAdvertisingParameters { IsConnectable = true, IsDiscoverable = true, ServiceData = sd0.AsBuffer() });
+            var adv = new BluetoothLEAdvertisement();
+            byte[] sd = [.. ServiceUuid.ToByteArray(bigEndian: true).Reverse(), .. tag, .. selfHash];
+            adv.DataSections.Add(new BluetoothLEAdvertisementDataSection(0x21, sd.AsBuffer()));
+            publisher = new BluetoothLEAdvertisementPublisher(adv);
+            publisher.StatusChanged += (p, e) =>
             {
-                IsConnectable = true,
-                IsDiscoverable = true,
-                ServiceData = serviceData.AsBuffer(),
-            });
+                if (e.Status == BluetoothLEAdvertisementPublisherStatus.Aborted) Log.Write($"ble advertise: {e.Error}");
+            };
+            publisher.Start();
             SetState("On");
         }
         catch (Exception e) { Log.Write("ble: " + e.Message); SetState("Bluetooth is off"); }
@@ -102,6 +114,8 @@ public sealed class Ble : IDisposable
         watcher = null;
         try { provider?.StopAdvertising(); } catch { }
         provider = null;
+        try { publisher?.Stop(); } catch { }
+        publisher = null;
         foreach (var l in links.Values) try { l.Service.Device.Dispose(); } catch { }
         links.Clear();
     }
@@ -118,67 +132,117 @@ public sealed class Ble : IDisposable
             if (!d.AsSpan(16, 4).SequenceEqual(tag)) continue;           // someone else's BlueHop
             var dev = Convert.ToHexString(d, 20, 4);
             if (dev == Convert.ToHexString(selfHash)) continue;
-            nearby[dev] = (e.BluetoothAddress, DateTime.UtcNow);
+            if (!nearby.TryGetValue(dev, out var old) || DateTime.UtcNow - old.seen > TimeSpan.FromSeconds(30) || old.addr != e.BluetoothAddress)
+                Log.Write($"ble: heard device {dev} ({e.BluetoothAddressType}, {e.RawSignalStrengthInDBm} dBm)");
+            nearby[dev] = (e.BluetoothAddress, e.BluetoothAddressType, DateTime.UtcNow);
         }
     }
 
-    IEnumerable<ulong> Fresh() => nearby.Values.Where(v => DateTime.UtcNow - v.seen < TimeSpan.FromSeconds(30)).Select(v => v.addr);
+    void OnWatcherStopped(BluetoothLEAdvertisementWatcher w, BluetoothLEAdvertisementWatcherStoppedEventArgs e)
+    {
+        // Windows stops the scan when Bluetooth is switched off or the radio is busy: start again.
+        if (!enabled || w != watcher) return;
+        Log.Write($"ble scan stopped: {e.Error}");
+        _ = Task.Delay(5000).ContinueWith(_ => { if (enabled && w == watcher) _ = Restart(); });
+    }
+
+    IEnumerable<(ulong addr, BluetoothAddressType type)> Fresh() =>
+        nearby.Values.Where(v => DateTime.UtcNow - v.seen < TimeSpan.FromSeconds(30)).Select(v => (v.addr, v.type));
 
     /// <summary>True if this device's BlueHop advertisement was heard recently.</summary>
     public bool IsNearby(string peerId) =>
         nearby.TryGetValue(Convert.ToHexString(HashOf(peerId)), out var v) && DateTime.UtcNow - v.seen < TimeSpan.FromSeconds(30);
 
-    public void SendAll(string packet) { foreach (var a in Fresh()) _ = Write(a, packet); }
+    public void SendAll(string packet)
+    {
+        // Let go of links nobody used for a while (e.g. a phone that moved to a new private address).
+        foreach (var a in links.Keys)
+            if (!lastUse.TryGetValue(a, out var t) || DateTime.UtcNow - t > TimeSpan.FromSeconds(90)) Drop(a);
+        foreach (var (a, t) in Fresh()) _ = Write(a, t, packet);
+    }
 
     public void Send(string peerId, string packet)
     {
         if (nearby.TryGetValue(Convert.ToHexString(HashOf(peerId)), out var v) && DateTime.UtcNow - v.seen < TimeSpan.FromSeconds(30))
-            _ = Write(v.addr, packet);
+            _ = Write(v.addr, v.type, packet);
     }
 
-    async Task Write(ulong addr, string packet)
+    async Task Write(ulong addr, BluetoothAddressType type, string packet)
     {
         if (!enabled) return;
-        var data = Encoding.UTF8.GetBytes(packet);
-        var id = (ushort)Interlocked.Increment(ref msgId);
+        // A device that just failed to connect is skipped for a while (the message still goes by Wi-Fi / internet),
+        // so failing connects don't pile up behind each other.
+        if (failedUntil.TryGetValue(addr, out var until) && DateTime.UtcNow < until) return;
+        var queued = DateTime.UtcNow;
         var gate = locks.GetOrAdd(addr, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync();
         try
         {
-            var ch = await Link(addr);
-            if (ch == null) return;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                // Messages are only worth sending while fresh (they expire after 2 minutes anyway, hellos repeat).
+                if (DateTime.UtcNow - queued > TimeSpan.FromSeconds(8)) return;
+                if (await WriteOnce(addr, type, packet)) { failedUntil.TryRemove(addr, out _); return; }
+                Drop(addr);
+            }
+            failedUntil[addr] = DateTime.UtcNow.AddSeconds(10);
+        }
+        finally { gate.Release(); }
+    }
+
+    async Task<bool> WriteOnce(ulong addr, BluetoothAddressType type, string packet)
+    {
+        var data = Encoding.UTF8.GetBytes(packet);
+        var id = (ushort)Interlocked.Increment(ref msgId);
+        try
+        {
+            var ch = await Link(addr, type);
+            if (ch == null) return false;
             // Each chunk must fit one ATT packet (no long writes): MTU - 3 bytes ATT header - 4 bytes ours.
             int per = 16;
             try { per = Math.Clamp(ch.Service.Session.MaxPduSize - 7, 16, ChunkData); } catch { }
             int count = (data.Length + per - 1) / per;
-            if (count > 255) return;
+            if (count > 255) return true;
             for (int i = 0; i < count; i++)
             {
                 var part = data.AsSpan(i * per, Math.Min(per, data.Length - i * per));
                 byte[] chunk = [(byte)id, (byte)(id >> 8), (byte)i, (byte)count, .. part];
-                var r = await ch.WriteValueWithResultAsync(chunk.AsBuffer(), GattWriteOption.WriteWithResponse);
-                if (r.Status != GattCommunicationStatus.Success) { Drop(addr); return; }
+                var r = await ch.WriteValueWithResultAsync(chunk.AsBuffer(), GattWriteOption.WriteWithResponse).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                if (r.Status != GattCommunicationStatus.Success) { Log.Write($"ble write {addr:X12}: {r.Status}"); return false; }
             }
+            lastUse[addr] = DateTime.UtcNow;
+            return true;
         }
-        catch (Exception e) { Log.Write($"ble write: {e.Message}"); Drop(addr); }
-        finally { gate.Release(); }
+        catch (Exception e) { Log.Write($"ble write {addr:X12}: {e.Message}"); return false; }
     }
 
-    async Task<GattCharacteristic?> Link(ulong addr)
+    async Task<GattCharacteristic?> Link(ulong addr, BluetoothAddressType type)
     {
         if (links.TryGetValue(addr, out var c)) return c;
-        var dev = await BluetoothLEDevice.FromBluetoothAddressAsync(addr);
-        if (dev == null) return null;
-        var svc = await dev.GetGattServicesForUuidAsync(ServiceUuid, BluetoothCacheMode.Uncached);
-        if (svc.Status != GattCommunicationStatus.Success || svc.Services.Count == 0) { dev.Dispose(); return null; }
-        var chs = await svc.Services[0].GetCharacteristicsForUuidAsync(MessageUuid, BluetoothCacheMode.Uncached);
-        if (chs.Status != GattCommunicationStatus.Success || chs.Characteristics.Count == 0) { dev.Dispose(); return null; }
-        return links[addr] = chs.Characteristics[0];
+        // Phones advertise from a random (private) address: connecting needs the address type too.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        BluetoothLEDevice? dev = null;
+        try
+        {
+            dev = await BluetoothLEDevice.FromBluetoothAddressAsync(addr, type).AsTask(cts.Token);
+            if (dev == null) { Log.Write($"ble link {addr:X12}: device not found"); return null; }
+            var svc = await dev.GetGattServicesForUuidAsync(ServiceUuid, BluetoothCacheMode.Uncached).AsTask(cts.Token);
+            if (svc.Status != GattCommunicationStatus.Success || svc.Services.Count == 0) { Log.Write($"ble link {addr:X12}: services {svc.Status}"); dev.Dispose(); return null; }
+            var chs = await svc.Services[0].GetCharacteristicsForUuidAsync(MessageUuid, BluetoothCacheMode.Uncached).AsTask(cts.Token);
+            if (chs.Status != GattCommunicationStatus.Success || chs.Characteristics.Count == 0) { Log.Write($"ble link {addr:X12}: characteristic {chs.Status}"); dev.Dispose(); return null; }
+            // Keep the link up between messages; otherwise Windows drops it after a few idle seconds and every
+            // message pays for a fresh connect.
+            try { svc.Services[0].Session.MaintainConnection = true; } catch { }
+            Log.Write($"ble link {addr:X12}: up");
+            return links[addr] = chs.Characteristics[0];
+        }
+        catch (Exception e) { Log.Write($"ble link {addr:X12}: {e.Message}"); dev?.Dispose(); return null; }
     }
 
     void Drop(ulong addr)
     {
-        if (links.TryRemove(addr, out var c)) try { c.Service.Device.Dispose(); } catch { }
+        if (links.TryRemove(addr, out var c))
+            try { c.Service.Session.MaintainConnection = false; c.Service.Device.Dispose(); } catch { }
     }
 
     async void OnWrite(GattLocalCharacteristic sender, GattWriteRequestedEventArgs args)

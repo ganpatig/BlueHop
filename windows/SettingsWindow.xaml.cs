@@ -46,6 +46,9 @@ public partial class SettingsWindow : Window
                 ? "None found yet. Make sure they're on the same Wi-Fi and use the same pair code."
                 : $"{peers.Count} device{(peers.Count == 1 ? "" : "s")} using your pair code";
             Welcome.Visibility = peers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            WifiToggle.IsChecked = s.UseWifi;
+            WifiCaption.Text = "The fastest way, used whenever your devices share a network." +
+                (new[] { s.UseWifi, s.UseBluetooth, s.UseInternet }.Count(x => x) == 1 ? " Keep at least one way on." : "");
             BleToggle.IsChecked = s.UseBluetooth;
             NetToggle.IsChecked = s.UseInternet;
             BleCaption.Text = "Talk to nearby devices directly when they're not on the same network. " + hub.BluetoothState switch
@@ -84,8 +87,16 @@ public partial class SettingsWindow : Window
     }
 
     void Auto_Click(object sender, RoutedEventArgs e) { s.Auto = AutoToggle.IsChecked == true; s.Save(); hub.Touch(); }
-    void Ble_Click(object sender, RoutedEventArgs e) { s.UseBluetooth = BleToggle.IsChecked == true; s.Save(); hub.PathsChanged(); }
-    void Net_Click(object sender, RoutedEventArgs e) { s.UseInternet = NetToggle.IsChecked == true; s.Save(); hub.PathsChanged(); }
+    // At least one way has to stay on, or the devices can't reach each other at all.
+    void SetPath(Action<bool> set, bool on)
+    {
+        set(on);
+        if (!s.UseWifi && !s.UseBluetooth && !s.UseInternet) set(true);
+        s.Save(); hub.PathsChanged(); Refresh();
+    }
+    void Wifi_Click(object sender, RoutedEventArgs e) => SetPath(v => s.UseWifi = v, WifiToggle.IsChecked == true);
+    void Ble_Click(object sender, RoutedEventArgs e) => SetPath(v => s.UseBluetooth = v, BleToggle.IsChecked == true);
+    void Net_Click(object sender, RoutedEventArgs e) => SetPath(v => s.UseInternet = v, NetToggle.IsChecked == true);
     void Startup_Click(object sender, RoutedEventArgs e) => AutoStart.Enabled = StartupToggle.IsChecked == true;
 
     void Code_Key(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) Code_Commit(sender, e); }

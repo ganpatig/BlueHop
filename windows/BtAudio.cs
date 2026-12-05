@@ -55,13 +55,19 @@ public static class BtAudio
                     if (!g.filters.Contains(filter)) g.filters.Add(filter);
                     groups[container] = g;
                 }
-                catch (Exception e) { Log.Write("list: " + e.Message); }
+                catch (Exception e) { LogOnce("list: " + e.Message); }
                 finally { Marshal.ReleaseComObject(dev); }
             }
         }
         // Only containers with a Bluetooth (bthenum) endpoint are Bluetooth devices; built-in speakers etc. drop out here.
-        return groups.Values.Where(g => g.mac != null)
+        var list = groups.Values.Where(g => g.mac != null)
             .Select(g => new Headset(g.mac!, g.name ?? "Bluetooth audio", g.connected, g.filters)).ToList();
+        // Headphones we handed to another device by switching their audio service off have no audio endpoints until
+        // it's switched back on, so Windows doesn't list them. Keep them, or we could never take them back.
+        foreach (var mac in OffMacs())
+            if (!list.Any(h => h.Mac == mac))
+                list.Add(new Headset(mac, NameOf(mac), false, []));
+        return list;
     }
 
     /// <summary>Diagnostics: every audio endpoint with its state and the KS filter it's wired to.</summary>
@@ -144,6 +150,7 @@ public static class BtAudio
 
     static void SaveOff(Dictionary<string, Guid[]> d)
     {
+        offCache = (DateTime.MinValue, []);
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(OffFile)!);
@@ -196,6 +203,38 @@ public static class BtAudio
         // A2DP first: it's the one that carries music and the one Windows connects on.
         LogSet(mac, true, svcs.OrderBy(g => g != BtService.A2dpSink).ToArray());
     });
+
+    static readonly Dictionary<string, string> names = new();
+    static string NameOf(string mac)
+    {
+        lock (names)
+        {
+            if (!names.TryGetValue(mac, out var n)) names[mac] = n = BtService.Name(mac) ?? "Bluetooth audio";
+            return n;
+        }
+    }
+
+    static (DateTime at, string[] macs) offCache = (DateTime.MinValue, []);
+    static string[] OffMacs()
+    {
+        lock (AudioServices)
+        {
+            if (DateTime.UtcNow - offCache.at > TimeSpan.FromSeconds(2)) offCache = (DateTime.UtcNow, LoadOff().Keys.ToArray());
+            return offCache.macs;
+        }
+    }
+
+    static readonly Dictionary<string, DateTime> logged = new();
+    /// <summary>The same message at most once a minute (List runs every second).</summary>
+    static void LogOnce(string msg)
+    {
+        lock (logged)
+        {
+            if (logged.TryGetValue(msg, out var t) && DateTime.UtcNow - t < TimeSpan.FromMinutes(1)) return;
+            logged[msg] = DateTime.UtcNow;
+        }
+        Log.Write(msg);
+    }
 
     static bool WeSwitchedOff(string mac) { lock (AudioServices) return LoadOff().ContainsKey(mac); }
 

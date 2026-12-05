@@ -149,12 +149,9 @@
                     <TextBlock Style="{StaticResource RowIcon}" Text="&#xE701;" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock Style="{StaticResource RowTitle}" Text="Same Wi-Fi or network" />
-                        <TextBlock Style="{StaticResource Caption}" Text="Always on. The fastest way, used whenever your devices share a network." />
+                        <TextBlock x:Name="WifiCaption" Style="{StaticResource Caption}" />
                     </StackPanel>
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Style="{StaticResource Icon}" Text="&#xE73E;" Foreground="#FF6CCB5F" Margin="0,0,6,0" />
-                        <TextBlock Text="On" Style="{StaticResource Body}" />
-                    </StackPanel>
+                    <CheckBox x:Name="WifiToggle" Grid.Column="2" Style="{StaticResource Toggle}" Margin="16,0,0,0" Click="Wifi_Click" />
                 </Grid>
             </Border>
             <Border Style="{StaticResource Card}">

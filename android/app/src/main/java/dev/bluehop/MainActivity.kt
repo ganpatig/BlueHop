@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
             disconnect = { HopService.start(this, HopService.ACTION_RELEASE) },
             selectHeadset = { mac: String -> prefs.edit().putString("headset", mac).apply(); tick++ },
             setAuto = { on: Boolean -> prefs.edit().putBoolean("auto", on).apply(); tick++ },
+            setWifi = { on: Boolean -> prefs.edit().putBoolean("useWifi", on).apply(); HopService.start(this, HopService.ACTION_PATHS); tick++ },
             setBluetooth = { on: Boolean -> prefs.edit().putBoolean("useBluetooth", on).apply(); HopService.start(this, HopService.ACTION_PATHS); tick++ },
             setInternet = { on: Boolean -> prefs.edit().putBoolean("useInternet", on).apply(); HopService.start(this, HopService.ACTION_PATHS); tick++ },
             saveCode = { c: String ->
