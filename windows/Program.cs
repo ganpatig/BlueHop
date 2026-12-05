@@ -109,6 +109,10 @@ static class Cli
                     // Round trip as the phone would see it.
                     var back = Beacon.Decode(k, t, "phone1", bw, h => h == Convert.ToHexString(Ble.HashOf("pc1")) ? "pc1" : null, ["407218BEC6BF"]);
                     Console.WriteLine(back?.ToJsonString());
+                    hello["lan"] = true; hello["net"] = false;
+                    var bf = Beacon.Encode(k, t, "pc1", 2, hello)!;
+                    Console.WriteLine(Convert.ToHexString(bf));
+                    Console.WriteLine(Beacon.Decode(k, t, "phone1", bf, h => h == Convert.ToHexString(Ble.HashOf("pc1")) ? "pc1" : null, ["407218BEC6BF"])?.ToJsonString());
                     return 0;
                 }
             case "--vector":

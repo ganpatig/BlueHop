@@ -26,6 +26,12 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
     private val sender = Executors.newSingleThreadExecutor()
     private var tokens = 20.0
     private var tokensAt = SystemClock.elapsedRealtime()
+    @Volatile private var conn: HttpURLConnection? = null
+    // The relay sends our own messages back to us: one that doesn't come back means the connection is dead
+    // (network gone, phone woke up...), long before ntfy's 45 s keepalive would tell.
+    private val echoLock = Any()
+    private var awaitingEcho: String? = null
+    private val checker = Executors.newSingleThreadScheduledExecutor()
 
     private fun setState(s: String) { if (s != state) { state = s; Log.i(TAG, "internet relay: $s"); onState() } }
 
@@ -34,12 +40,21 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
         server = serverUrl?.trimEnd('/')
         topic = topicFor(code)
         encKey = encKeyFor(code)
-        if (server == null) { setState("Off"); return }
-        val gen = generation
+        if (server == null) { runCatching { conn?.disconnect() }; setState("Off"); return }
+        start()
+    }
+
+    private fun start() {
+        synchronized(echoLock) { awaitingEcho = null }
+        val gen = ++generation
+        runCatching { conn?.disconnect() }
         Thread({ listen(gen) }, "bluehop-relay").start()
     }
 
-    fun stop() { generation++; setState("Off") }
+    /** The network changed: reconnect now if we're not connected (skips the retry wait). */
+    fun networkChanged() { if (server != null && state != "Online") start() }
+
+    fun stop() { generation++; runCatching { conn?.disconnect() }; setState("Off") }
 
     private fun listen(gen: Int) {
         var backoff = 2L
@@ -47,7 +62,7 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
             var conn: HttpURLConnection? = null
             try {
                 setState("Connecting")
-                conn = (URL("$server/$topic/json").openConnection() as HttpURLConnection).apply {
+                conn = (URL("$server/$topic/json").openConnection() as HttpURLConnection).also { this.conn = it }.apply {
                     connectTimeout = 15_000
                     readTimeout = 100_000 // ntfy keepalive is every 45 s
                     setRequestProperty("User-Agent", "BlueHop/1")
@@ -59,7 +74,9 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
                     val line = reader.readLine() ?: break
                     val ev = runCatching { JSONObject(line) }.getOrNull() ?: continue
                     if (ev.optString("event") != "message") continue
-                    decrypt(encKey, ev.optString("message"))?.let(deliver)
+                    val msg = ev.optString("message")
+                    synchronized(echoLock) { if (awaitingEcho == msg) awaitingEcho = null }
+                    decrypt(encKey, msg)?.let(deliver)
                 }
             } catch (e: Exception) {
                 if (gen == generation) Log.i(TAG, "relay: $e")
@@ -69,7 +86,7 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
             if (gen != generation) return
             setState("Offline")
             Thread.sleep(backoff * 1000)
-            backoff = minOf(backoff * 2, 60)
+            backoff = minOf(backoff * 2, 20)
         }
     }
 
@@ -90,16 +107,27 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
         if (state != "Online" || !take()) return false
         val url = "$s/$topic"
         val body = encrypt(encKey, packet)
+        val check = synchronized(echoLock) { (awaitingEcho == null).also { if (it) awaitingEcho = body } }
+        fun forget() = synchronized(echoLock) { if (awaitingEcho == body) awaitingEcho = null }
         sender.execute {
             runCatching {
                 val c = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; doOutput = true; connectTimeout = 10_000; readTimeout = 10_000
+                    requestMethod = "POST"; doOutput = true; connectTimeout = 20_000; readTimeout = 20_000
                     setRequestProperty("Cache", "no"); setRequestProperty("Firebase", "no"); setRequestProperty("User-Agent", "BlueHop/1")
                 }
                 c.outputStream.use { it.write(body.toByteArray()) }
-                if (c.responseCode !in 200..299) Log.i(TAG, "relay publish: ${c.responseCode}")
+                val ok = c.responseCode in 200..299
                 c.disconnect()
-            }.onFailure { Log.i(TAG, "relay publish: $it") }
+                if (!ok) { Log.i(TAG, "relay publish: ${c.responseCode}"); forget() }
+                // The server took it: it reaches every listener (us included) within a second or two.
+                else if (check) checker.schedule({
+                    val dead = synchronized(echoLock) { (awaitingEcho == body).also { if (it) awaitingEcho = null } }
+                    if (dead && server != null && state == "Online") { Log.i(TAG, "relay: own message didn't come back, reconnecting"); setState("Offline"); start() }
+                }, 5, java.util.concurrent.TimeUnit.SECONDS)
+            }.onFailure {
+                // Sending failed (slow or no network): that alone doesn't say the listening connection is dead.
+                Log.i(TAG, "relay publish: $it"); forget()
+            }
         }
         return true
     }

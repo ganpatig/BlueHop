@@ -12,6 +12,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -87,6 +90,35 @@ class HopService : Service() {
     lateinit var relay: Relay; private set
     lateinit var ble: BleLink; private set
     @Volatile private var lastRelayHello = 0L
+    @Volatile private var relayOnline = false
+    private val lastReply = ConcurrentHashMap<String, Long>()
+    private var netChange: java.util.concurrent.ScheduledFuture<*>? = null
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) = networkChanged()
+        override fun onLost(n: Network) = networkChanged()
+    }
+
+    /** Wi-Fi path on and the phone on Wi-Fi or Ethernet (mobile data has no local network to find devices on). */
+    private val lanUp: Boolean get() = useWifi && runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { n -> cm.getNetworkCapabilities(n)?.let { it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || it.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) } == true }
+    }.getOrDefault(true)
+
+    @Synchronized private fun networkChanged() {
+        netChange?.cancel(false)
+        netChange = ticker.schedule({
+            runCatching {
+                val lan = lanUp
+                Log.i(TAG, "network changed (local network ${if (lan) "up" else "down"})")
+                relay.networkChanged()
+                // Lost the local network: nothing is reachable over Wi-Fi any more, show it now (not 8 s later).
+                if (!lan) peers.values.forEach { it.lastWifi = -1_000_000L }
+                sendHello(true)
+                listener?.invoke()
+            }
+        }, 700, TimeUnit.MILLISECONDS)
+    }
     @Volatile private var lastBleHello = 0L
     @Volatile private var local: List<Headset> = emptyList()
     @Volatile private var lastLoud = 0L
@@ -128,11 +160,23 @@ class HopService : Service() {
         Thread(::receiveLoop, "bluehop-rx").start()
         relay = Relay({ deliver(it, Via.INTERNET, null) }, {
             // Relay just connected: say hello through it now rather than at the next 30 s interval.
-            if (relay.state == "Online") { lastRelayHello = 0L; flows.execute { sendHello(true) } }
+            val on = relay.state == "Online"
+            if (on != relayOnline) {
+                relayOnline = on
+                // Our relay connection dropped: no device is reachable through the internet until it's back.
+                if (!on) peers.values.forEach { it.lastInternet = -1_000_000L }
+                lastRelayHello = 0L
+                flows.execute { sendHello(true) } // also tells nearby devices (beacon) right away
+            }
             listener?.invoke()
         })
         ble = BleLink(this, selfId, { deliver(it, Via.BLUETOOTH, null) }, { listener?.invoke() }, ::onBeacon)
         applyPaths()
+        runCatching { getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback) }
+        runCatching {
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
+                android.net.NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), netCallback2)
+        }
         instance = this // only now: the screens read relay/ble state through it
         ticker.scheduleWithFixedDelay({ runCatching { tick() }.onFailure { Log.w(TAG, "tick", it) } }, 0, 300, TimeUnit.MILLISECONDS)
     }
@@ -148,7 +192,14 @@ class HopService : Service() {
         return START_STICKY
     }
 
+    // Wi-Fi joined/lost while mobile data stays the default network.
+    private val netCallback2 = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) = networkChanged()
+        override fun onLost(n: Network) = networkChanged()
+    }
+
     override fun onDestroy() {
+        runCatching { getSystemService(ConnectivityManager::class.java).run { unregisterNetworkCallback(netCallback); unregisterNetworkCallback(netCallback2) } }
         instance = null
         ticker.shutdownNow(); flows.shutdownNow()
         runCatching { unregisterReceiver(btReceiver) }
@@ -511,12 +562,28 @@ class HopService : Service() {
         relay.publish(p)
     }
 
+    /** Our hello; "lan"/"net" say which backup paths work here, so other devices can show a ✗ straight away. */
+    private fun helloMsg(): JSONObject {
+        val hs = JSONArray()
+        local.forEach { hs.put(JSONObject().put("h", it.mac).put("n", it.name).put("c", it.connected)) }
+        return JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere)
+            .put("call", inCall).put("hs", hs).put("lan", lanUp).put("net", relay.state == "Online")
+    }
+
+    /** A hello to one device on one path only (to answer a device that just appeared on that path). */
+    private fun helloVia(to: Peer, via: Via) {
+        val p = pack(helloMsg().put("to", to.id))
+        when (via) {
+            Via.WIFI -> to.lan?.let { lan -> val b = p.toByteArray(); sendRaw(b, lan) }
+            Via.INTERNET -> if (relay.hasSpare) relay.publish(p)
+            else -> {}
+        }
+    }
+
     /** Wi-Fi gets every hello; Bluetooth every 5 s; the relay every 30 s (it allows only a few messages a minute). */
     private fun sendHello(changed: Boolean = false) {
         if (socket == null) return
-        val hs = JSONArray()
-        local.forEach { hs.put(JSONObject().put("h", it.mac).put("n", it.name).put("c", it.connected)) }
-        val hello = JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere).put("call", inCall).put("hs", hs)
+        val hello = helloMsg()
         // The short form is on air all the time as our Bluetooth beacon; the Bluetooth connection only carries the
         // full hello (names, headphone lists) every 30 s.
         ble.setBeaconState(JSONObject(hello.toString()))
@@ -557,6 +624,13 @@ class HopService : Service() {
             if (Math.abs(System.currentTimeMillis() - m.optLong("ts")) > 120_000) return
             val p = peers.getOrPut(id) { Peer(id) }
             val now = SystemClock.elapsedRealtime()
+            // A device that just showed up on Wi-Fi or the internet: answer on that path at once, so it sees us too
+            // without waiting for our next scheduled hello (30 s on the internet).
+            if (m.optString("type") == "hello" && via != Via.BLUETOOTH && !p.fresh(via) && now - (lastReply["$id/$via"] ?: -100_000L) > 10_000) {
+                lastReply["$id/$via"] = now
+                if (via == Via.WIFI) p.lan = from
+                flows.execute { runCatching { helloVia(p, via) } }
+            }
             when (via) {
                 Via.WIFI -> { p.lastWifi = now; p.lan = from }
                 Via.BLUETOOTH -> p.lastBluetooth = now
@@ -573,6 +647,11 @@ class HopService : Service() {
     }
 
     private fun handle(m: JSONObject, p: Peer, via: Via) {
+        if (m.optString("type") == "hello") {
+            // The device says it has lost its network or relay connection: that path is down now.
+            if (m.has("lan") && !m.optBoolean("lan")) p.lastWifi = -1_000_000L
+            if (m.has("net") && !m.optBoolean("net")) p.lastInternet = -1_000_000L
+        }
         when (m.optString("type")) {
             "hello" -> if (m.optBoolean("partial")) {
                 // A Bluetooth beacon: only the state.

@@ -43,6 +43,12 @@ class ProtoTest {
         assertEquals("2C5279343A4ACB76341231B3788A13EFBEEAEB4D9C87ADDB", BleLink.hex(bw))
         assertEquals("2C5279343A4ACB7601000001EAEB4D0000000000FF8F772B", BleLink.hex(Beacon.encode(k, t, "pc1", 1, hello)!!))
         val pc = BleLink.hex(BleLink.hashOf("pc1"))
+        // Network flags (0.5.1): local network up, internet relay down.
+        val bf = Beacon.encode(k, t, "pc1", 2, JSONObjectCopy(hello).put("lan", true).put("net", false))!!
+        assertEquals("2C5279343A4ACB7602000015EAEB4D000000000093164E57", BleLink.hex(bf))
+        val fb = Beacon.decode(k, t, "phone1", bf, { if (it == pc) "pc1" else null }, emptyList())!!
+        assertEquals(true, fb.getBoolean("lan")); assertEquals(false, fb.getBoolean("net"))
+        assertEquals(false, Beacon.decode(k, t, "phone1", Beacon.encode(k, t, "pc1", 1, hello)!!, { "pc1" }, emptyList())!!.has("net"))
         val back = Beacon.decode(k, t, "phone1", bw, { if (it == pc) "pc1" else null }, listOf("407218BEC6BF"))!!
         assertEquals("want", back.getString("type")); assertEquals("pc1", back.getString("from"))
         assertEquals("phone1", back.getString("to")); assertEquals("beef", back.getString("id"))
@@ -51,6 +57,8 @@ class ProtoTest {
         assertNull(Beacon.decode(k, t, "phone1", bw.copyOf().also { it[11] = 0 }, { "pc1" }, emptyList()))
         assertNull(Beacon.decode(Proto.keyFor("abcd-2346"), t, "phone1", bw, { "pc1" }, emptyList()))
     }
+
+    private fun JSONObjectCopy(o: org.json.JSONObject) = org.json.JSONObject(o.toString())
 
     @Test fun macFormat() = assertEquals("407218BEC6BF", Proto.mac("40:72:18:be:c6:bf"))
 }

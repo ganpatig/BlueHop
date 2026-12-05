@@ -14,7 +14,8 @@ namespace BlueHop;
 ///   [8..10)  seq         u16 LE, new for every new beacon
 ///   [10]     kind        low nibble: 0 state, 1 want, 2 released, 3 busy, 4 freed;
 ///                        flags 0x10 force, 0x20 auto, 0x40 call, 0x80 connected (multipoint want)
-///   [11..20) body        state: [11] bit0 playing, bit1 on a call; [12..15) headphones connected here (mac hash)
+///   [11..20) body        state: [11] bit0 playing, bit1 on a call, bit2 has a local network, bit3 internet relay
+///                               online, bit4 bits 2-3 present; [12..15) headphones connected here (mac hash)
 ///                        else:  [11..15) target (SHA-256(id)[0..4], zero = everyone); [15..17) request id u16 LE;
 ///                               [17..20) headphones (mac hash)
 ///   [20..24) signature   HMAC(pair key, "bluehop-beacon" + bytes [0..20))[0..4]
@@ -51,6 +52,9 @@ public static class Beacon
         if (type == 0)
         {
             b[11] = (byte)(((bool?)m["playing"] == true ? 1 : 0) | ((bool?)m["call"] == true ? 2 : 0));
+            // Which backup paths this device has right now (bit 4 says the bits are there; 0.5.0 didn't send them).
+            if (m["lan"] != null || m["net"] != null)
+                b[11] |= (byte)(0x10 | ((bool?)m["lan"] == true ? 4 : 0) | ((bool?)m["net"] == true ? 8 : 0));
             b[10] = 0;
             if (m["hs"] is JsonArray hs && hs.OfType<JsonObject>().FirstOrDefault(h => (bool?)h["c"] == true) is { } c)
                 MacHash((string?)c["h"] ?? "").CopyTo(b, 12);
@@ -96,6 +100,7 @@ public static class Beacon
             m["partial"] = true;
             m["playing"] = (b[11] & 1) != 0;
             m["call"] = (b[11] & 2) != 0;
+            if ((b[11] & 0x10) != 0) { m["lan"] = (b[11] & 4) != 0; m["net"] = (b[11] & 8) != 0; }
             m["hc"] = MacOf(12);
         }
         else

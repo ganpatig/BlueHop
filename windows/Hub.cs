@@ -69,8 +69,15 @@ public sealed class Hub : IDisposable
         net = new Net(s);
         net.Received += OnMessage;
         net.LocalMacs = () => LocalHeadsets.Select(h => h.Mac).ToList();
-        net.Relay.StateChanged += () => Changed?.Invoke();
+        net.Relay.StateChanged += OnRelayState;
         net.PathUp += () => SendHello(true);
+        net.NetworkChanged += () =>
+        {
+            // Lost the local network: nothing is reachable over Wi-Fi any more, show it now (not 8 s later).
+            if (!net.LanUp) lock (gate) foreach (var p in peers.Values) p.LastWifi = DateTime.MinValue;
+            SendHello(true);
+            Changed?.Invoke();
+        };
         net.Ble.StateChanged += () => Changed?.Invoke();
         timer = new System.Threading.Timer(_ => Tick(), null, 0, 250);
     }
@@ -282,12 +289,35 @@ public sealed class Hub : IDisposable
 
     void SetStatus(string st) { Status = st; Changed?.Invoke(); }
 
+    bool relayOnline;
+    void OnRelayState()
+    {
+        bool on = net.Relay.State == "Online";
+        if (on != relayOnline)
+        {
+            relayOnline = on;
+            // Our relay connection dropped: no device is reachable through the internet until it's back.
+            if (!on) lock (gate) foreach (var p in peers.Values) p.LastInternet = DateTime.MinValue;
+            SendHello(true); // tells nearby devices (beacon) right away
+        }
+        Changed?.Invoke();
+    }
+
+    readonly Dictionary<(string, Via), DateTime> lastReply = new();
+
     void SendHello(bool changed = false)
     {
         var hs = new JsonArray();
         foreach (var h in LocalHeadsets) hs.Add(new JsonObject { ["h"] = h.Mac, ["n"] = h.Name, ["c"] = h.Connected });
-        net.Hello(new JsonObject { ["type"] = "hello", ["name"] = s.Name, ["plat"] = "windows", ["playing"] = PlayingHere, ["call"] = InCall, ["hs"] = hs }, changed);
+        net.Hello(HelloMsg(hs), changed);
     }
+
+    JsonObject HelloMsg(JsonArray hs) => new()
+    {
+        ["type"] = "hello", ["name"] = s.Name, ["plat"] = "windows", ["playing"] = PlayingHere, ["call"] = InCall, ["hs"] = hs,
+        // Which backup paths work here, so other devices can show a ✗ straight away when one goes.
+        ["lan"] = net.LanUp, ["net"] = net.Relay.State == "Online",
+    };
 
     void OnMessage(JsonObject m, Via via, IPEndPoint? from)
     {
@@ -298,6 +328,17 @@ public sealed class Hub : IDisposable
         {
             if (!peers.TryGetValue(id, out p!)) peers[id] = p = new Peer { Id = id };
             var now = DateTime.UtcNow;
+            // A device that just showed up on Wi-Fi or the internet: answer on that path at once, so it sees us
+            // too without waiting for our next scheduled hello (30 s on the internet).
+            if (type == "hello" && via != Via.Bluetooth && !p.Fresh(via) && (!lastReply.TryGetValue((id, via), out var lr) || now - lr > TimeSpan.FromSeconds(10)))
+            {
+                lastReply[(id, via)] = now;
+                var hs0 = new JsonArray();
+                foreach (var h in local) hs0.Add(new JsonObject { ["h"] = h.Mac, ["n"] = h.Name, ["c"] = h.Connected });
+                var reply = HelloMsg(hs0);
+                var to = p;
+                _ = Task.Run(() => net.HelloVia(reply, to, via));
+            }
             switch (via)
             {
                 case Via.Wifi: p.LastWifi = now; p.Lan = from; break;
@@ -306,6 +347,13 @@ public sealed class Hub : IDisposable
             }
         }
         if (m["dup"] != null) return; // same message by another path: only its path mattered
+        if (type == "hello")
+            lock (gate)
+            {
+                // The device says it has lost its network or relay connection: that path is down now.
+                if ((bool?)m["lan"] == false) p.LastWifi = DateTime.MinValue;
+                if ((bool?)m["net"] == false) p.LastInternet = DateTime.MinValue;
+            }
         switch (type)
         {
             case "hello" when (bool?)m["partial"] == true:

@@ -232,6 +232,7 @@ private fun DevicesCard(s: UiState) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Boolean, paths: List<Pair<String, Boolean>> = emptyList()) {
     ListItem(
@@ -246,28 +247,31 @@ private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Bool
         headlineContent = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
             Column {
-                Text(detail)
+                // Under the name (not beside it), so long names and large text still fit.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(detail, Modifier.align(Alignment.CenterVertically))
+                    if (has) Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
+                        Row(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Headphones, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Has headphones", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
                 // A check or a cross for each way this phone reaches the device right now.
-                if (paths.isNotEmpty()) Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Each label stays on one line; labels that don't fit go to the next line (large text, narrow screens).
+                if (paths.isNotEmpty()) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     paths.forEach { (name, ok) ->
                         val c = if (ok) Color(0xFF2E9E4F) else MaterialTheme.colorScheme.outline
-                        Icon(if (ok) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(14.dp), tint = c)
-                        Spacer(Modifier.width(3.dp))
-                        Text(name, style = MaterialTheme.typography.labelSmall, color = c)
-                        Spacer(Modifier.width(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(if (ok) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(14.dp), tint = c)
+                            Spacer(Modifier.width(3.dp))
+                            Text(name, style = MaterialTheme.typography.labelSmall, color = c, maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
         },
-        trailingContent = if (has) { {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
-                Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Headphones, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Connected", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                }
-            }
-        } } else null,
     )
 }
 

@@ -16,7 +16,8 @@ import javax.crypto.spec.SecretKeySpec
  *   [8..10)  seq         u16 LE
  *   [10]     kind        low nibble: 0 state, 1 want, 2 released, 3 busy, 4 freed;
  *                        flags 0x10 force, 0x20 auto, 0x40 call, 0x80 connected
- *   [11..20) body        state: [11] bit0 playing, bit1 on a call; [12..15) headphones connected here (mac hash)
+ *   [11..20) body        state: [11] bit0 playing, bit1 on a call, bit2 has a local network, bit3 internet relay
+ *                               online, bit4 bits 2-3 present; [12..15) headphones connected here (mac hash)
  *                        else:  [11..15) target hash (zero = everyone); [15..17) request id u16 LE; [17..20) mac hash
  *   [20..24) signature   HMAC(pair key, "bluehop-beacon" + bytes [0..20))[0..4]
  */
@@ -42,7 +43,10 @@ object Beacon {
         b[8] = seq.toByte(); b[9] = (seq shr 8).toByte()
         if (type == 0) {
             b[10] = 0
-            b[11] = ((if (m.optBoolean("playing")) 1 else 0) or (if (m.optBoolean("call")) 2 else 0)).toByte()
+            var st = (if (m.optBoolean("playing")) 1 else 0) or (if (m.optBoolean("call")) 2 else 0)
+            // Which backup paths this device has right now (bit 4 says the bits are there; 0.5.0 didn't send them).
+            if (m.has("lan") || m.has("net")) st = st or 0x10 or (if (m.optBoolean("lan")) 4 else 0) or (if (m.optBoolean("net")) 8 else 0)
+            b[11] = st.toByte()
             val hs = m.optJSONArray("hs")
             if (hs != null) for (i in 0 until hs.length()) {
                 val o = hs.getJSONObject(i)
@@ -84,7 +88,9 @@ object Beacon {
         val m = JSONObject().put("type", TYPES[type]).put("from", from).put("v", 1)
             .put("seq", -1L - seq).put("ts", System.currentTimeMillis()).put("beacon", true)
         if (type == 0) {
-            m.put("partial", true).put("playing", (b[11].toInt() and 1) != 0).put("call", (b[11].toInt() and 2) != 0)
+            val st = b[11].toInt()
+            m.put("partial", true).put("playing", (st and 1) != 0).put("call", (st and 2) != 0)
+            if ((st and 0x10) != 0) m.put("lan", (st and 4) != 0).put("net", (st and 8) != 0)
             macOf(12)?.let { m.put("hc", it) }
         } else {
             val target = b.copyOfRange(11, 15)

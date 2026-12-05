@@ -23,6 +23,9 @@ public sealed class Relay : IDisposable
     double tokens = 20;
     DateTime tokensAt = DateTime.UtcNow;
     readonly object gate = new();
+    // The relay sends our own messages back to us: a message that doesn't come back means the connection is dead
+    // (Wi-Fi gone, laptop woke from sleep...), long before ntfy's 45 s keepalive would tell.
+    (string body, DateTime at)? awaitingEcho;
 
     public string State { get; private set; } = "Off";
     public event Action? StateChanged;
@@ -72,9 +75,23 @@ public sealed class Relay : IDisposable
         topic = TopicFor(code);
         encKey = EncKeyFor(code);
         if (server == null) { SetState("Off"); return; }
+        Start();
+    }
+
+    void Start()
+    {
+        lock (gate) awaitingEcho = null;
+        cts?.Cancel();
         cts = new CancellationTokenSource();
         var ct = cts.Token;
         _ = Task.Run(() => Listen(ct));
+    }
+
+    /// <summary>The network changed: reconnect now if we're not connected (skips the retry wait).</summary>
+    public void NetworkChanged()
+    {
+        if (server == null) return;
+        if (State != "Online") Start();
     }
 
     void SetState(string st) { if (st != State) { State = st; Log.Write("internet relay: " + st); StateChanged?.Invoke(); } }
@@ -100,7 +117,9 @@ public sealed class Relay : IDisposable
                     var line = await read;
                     if (line == null) break;
                     if (JsonNode.Parse(line) is not JsonObject ev || (string?)ev["event"] != "message") continue;
-                    if (Decrypt(encKey, (string?)ev["message"] ?? "") is { } packet) deliver(packet);
+                    var msg = (string?)ev["message"] ?? "";
+                    lock (gate) if (awaitingEcho?.body == msg) awaitingEcho = null;
+                    if (Decrypt(encKey, msg) is { } packet) deliver(packet);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -108,7 +127,7 @@ public sealed class Relay : IDisposable
             if (ct.IsCancellationRequested) return;
             SetState("Offline");
             try { await Task.Delay(TimeSpan.FromSeconds(backoff), ct); } catch { return; }
-            backoff = Math.Min(backoff * 2, 60);
+            backoff = Math.Min(backoff * 2, 20);
         }
     }
 
@@ -134,6 +153,8 @@ public sealed class Relay : IDisposable
         if (server == null || State != "Online" || !Take()) return false;
         var url = $"{server}/{topic}";
         var body = Encrypt(encKey, packet);
+        bool check;
+        lock (gate) { check = awaitingEcho == null; if (check) awaitingEcho = (body, DateTime.UtcNow); }
         _ = Task.Run(async () =>
         {
             try
@@ -141,10 +162,23 @@ public sealed class Relay : IDisposable
                 using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body) };
                 req.Headers.Add("Cache", "no");
                 req.Headers.Add("Firebase", "no");
-                using var r = await http.SendAsync(req);
-                if (!r.IsSuccessStatusCode) Log.Write($"relay publish: {(int)r.StatusCode}");
+                using var c = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var r = await http.SendAsync(req, c.Token);
+                if (!r.IsSuccessStatusCode) { Log.Write($"relay publish: {(int)r.StatusCode}"); lock (gate) if (awaitingEcho?.body == body) awaitingEcho = null; return; }
             }
-            catch (Exception e) { Log.Write("relay publish: " + e.Message); }
+            catch (Exception e)
+            {
+                // Sending failed (slow or no network): that alone doesn't say the listening connection is dead.
+                Log.Write($"relay publish: {e.GetType().Name} {e.Message}");
+                lock (gate) if (awaitingEcho?.body == body) awaitingEcho = null;
+                return;
+            }
+            if (!check) return;
+            // The server took it: it reaches every listener (us included) within a second or two.
+            await Task.Delay(5000);
+            bool dead;
+            lock (gate) { dead = awaitingEcho?.body == body; if (dead) awaitingEcho = null; }
+            if (dead && server != null && State == "Online") { Log.Write("relay: own message didn't come back, reconnecting"); SetState("Offline"); Start(); }
         });
         return true;
     }

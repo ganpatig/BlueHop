@@ -27,7 +27,10 @@ with iCloud as the fallback); Wi-Fi and the internet are backups:
 
 Every message is signed with your **pair code** (HMAC-SHA256), so other people's BlueHop devices are ignored. A
 message goes out on every available path and the receiver drops the copies. Each device in the list shows a ✓ or ✗
-for Bluetooth, Wi-Fi and Internet, so you can see which ways it is reachable right now.
+for Bluetooth, Wi-Fi and Internet, so you can see which ways it is reachable right now. The marks follow changes within a
+second or two: each device says in its Bluetooth beacon and hellos whether it still has a local network and an
+internet relay connection; a device that loses its network shows ✗ at once; and the relay connection is checked by
+watching our own messages come back (a silent dead connection is reconnected within ~5 s instead of ~100 s).
 
 * Bluetooth beacons: each device constantly advertises a 24-byte signed beacon (manufacturer data) saying whether
   it is playing, on a call, and which headphones it has. A handoff ("I want them", "released", "busy") is put in the
@@ -77,13 +80,13 @@ The tray icon / status-bar icon shows the state on its own:
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.5.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.5.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.5.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.5.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
 
 **More PCs:** every device in a group shares one pair code. On the second laptop open Settings → *Join your other

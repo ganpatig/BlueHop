@@ -35,6 +35,9 @@ public sealed class Net : IDisposable
     public event Action<JsonObject, Via, IPEndPoint?>? Received;
     /// <summary>A path just came up: say hello on it now instead of at the next interval.</summary>
     public event Action? PathUp;
+    /// <summary>A network adapter came or went (Wi-Fi joined or lost, cable, sleep/wake).</summary>
+    public event Action? NetworkChanged;
+    System.Threading.Timer? netDebounce;
     /// <summary>The MACs of this device's headphones (to read the headphone hashes in beacons).</summary>
     public Func<IEnumerable<string>> LocalMacs = () => [];
     // Sender hash (as in beacons) -> device id, for every device we've heard from or met before.
@@ -71,6 +74,9 @@ public sealed class Net : IDisposable
         Relay.StateChanged += () => { if (Relay.State == "Online") { lastRelayHello = DateTime.MinValue; PathUp?.Invoke(); } };
         Ble = new Ble(SelfId, p => Deliver(p, Via.Bluetooth, null));
         Ble.BeaconHeard += OnBeacon;
+        NetworkChange.NetworkAddressChanged += (_, _) =>
+            (netDebounce ??= new System.Threading.Timer(_ => { Log.Write($"network changed (local network {(HasLan() ? "up" : "down")})"); Relay.NetworkChanged(); NetworkChanged?.Invoke(); }))
+            .Change(700, Timeout.Infinite);
         ApplySettings();
     }
 
@@ -125,6 +131,33 @@ public sealed class Net : IDisposable
         var now = DateTime.UtcNow;
         if (changed || now - lastBleHello > TimeSpan.FromSeconds(30)) { lastBleHello = now; Ble.SendAll(p); }
         if (((changed && Relay.HasSpare) || now - lastRelayHello > TimeSpan.FromSeconds(30)) && Relay.Publish(p)) lastRelayHello = now;
+    }
+
+    /// <summary>Wi-Fi path on and this PC on a network with a router (not just virtual adapters).</summary>
+    public bool LanUp => s.UseWifi && HasLan();
+
+    static bool HasLan()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(ni =>
+                ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                && ni.GetIPProperties().GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)));
+        }
+        catch { return true; }
+    }
+
+    /// <summary>A hello to one device on one path only (to answer a device that just appeared on that path).</summary>
+    public void HelloVia(JsonObject m, Peer to, Via via)
+    {
+        m["to"] = to.Id;
+        var p = Pack(m);
+        if (via == Via.Wifi && s.UseWifi && to.Lan is { } ep)
+        {
+            var bytes = Encoding.UTF8.GetBytes(p);
+            try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
+        }
+        else if (via == Via.Internet && Relay.HasSpare) Relay.Publish(p);
     }
 
     /// <summary>To everyone, on every path.</summary>
