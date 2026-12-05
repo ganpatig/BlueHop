@@ -19,7 +19,7 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         SourceInitialized += (_, _) => Win11.Style(new WindowInteropHelper(this).Handle, backdrop: Win11.Mica);
         VersionText.Text = $"BlueHop {typeof(App).Assembly.GetName().Version?.ToString(3)}";
-        CodeBox.Text = s.Code;
+        CodeText.Text = s.Code;
         NameBox.Text = s.Name;
         StartupToggle.IsChecked = AutoStart.Enabled;
         RefreshFirewall();
@@ -37,14 +37,12 @@ public partial class SettingsWindow : Window
             HeadsetBox.SelectedItem = list.FirstOrDefault(x => x.Mac == h?.Mac);
             HeadsetBox.IsEnabled = list.Count > 0;
             AutoToggle.IsChecked = s.Auto;
-            var peers = hub.Peers;
-            DeviceList.ItemsSource = peers.Select(p => new DeviceRow(
-                p.Plat == "android" ? "" : "", p.Name,
-                (p.Plat == "android" ? "Android" : "Windows") + " · via " + p.PathName + (p.Playing ? " · Playing" : ""),
-                h != null && p.Has(h.Mac) ? Visibility.Visible : Visibility.Collapsed)).ToList();
+            var peers = hub.AllPeers;
+            DeviceList.ItemsSource = peers.Select(p => DeviceRow.For(p, h) with { Paths = DeviceRow.ChipsFor(p, s) }).ToList();
+            int online = peers.Count(p => p.Online);
             DevicesCaption.Text = peers.Count == 0
-                ? "None found yet. Make sure they're on the same Wi-Fi and use the same pair code."
-                : $"{peers.Count} device{(peers.Count == 1 ? "" : "s")} using your pair code";
+                ? "None found yet. Install BlueHop on your other devices and give them this pair code."
+                : $"{online} of {peers.Count} device{(peers.Count == 1 ? "" : "s")} reachable right now";
             Welcome.Visibility = peers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             WifiToggle.IsChecked = s.UseWifi;
             WifiCaption.Text = "The fastest way, used whenever your devices share a network." +
@@ -99,13 +97,22 @@ public partial class SettingsWindow : Window
     void Net_Click(object sender, RoutedEventArgs e) => SetPath(v => s.UseInternet = v, NetToggle.IsChecked == true);
     void Startup_Click(object sender, RoutedEventArgs e) => AutoStart.Enabled = StartupToggle.IsChecked == true;
 
-    void Code_Key(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) Code_Commit(sender, e); }
-    void Code_Commit(object sender, RoutedEventArgs e)
+    void Code_Key(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) Join_Click(sender, e); }
+
+    void Join_Click(object sender, RoutedEventArgs e)
     {
         var c = CodeBox.Text.Trim().ToUpperInvariant();
-        if (Net.NormalizeCode(c).Length < 6) { CodeBox.Text = s.Code; return; }
-        if (Net.NormalizeCode(c) == Net.NormalizeCode(s.Code)) return;
+        if (Net.NormalizeCode(c).Length < 6) { JoinCaption.Text = "That code is too short. Pair codes look like K7Q2-M9XP."; return; }
+        if (Net.NormalizeCode(c) == Net.NormalizeCode(s.Code)) { JoinCaption.Text = "That's already this PC's code."; return; }
+        SetCode(c);
+        CodeBox.Text = "";
+        JoinCaption.Text = $"Joined {c}. Your other devices with this code show up under Your devices within a few seconds.";
+    }
+
+    void SetCode(string c)
+    {
         s.Code = c; s.Save(); hub.CodeChanged();
+        CodeText.Text = c;
     }
 
     void NewCode_Click(object sender, RoutedEventArgs e)
@@ -113,8 +120,7 @@ public partial class SettingsWindow : Window
         var r = MessageBox.Show(this, "Your other devices will stop switching with this PC until you enter the new code on them too.",
             "Make a new pair code?", MessageBoxButton.OKCancel, MessageBoxImage.None);
         if (r != MessageBoxResult.OK) return;
-        CodeBox.Text = Settings.NewCode();
-        Code_Commit(sender, e);
+        SetCode(Settings.NewCode());
     }
 
     void Copy_Click(object sender, RoutedEventArgs e) { try { Clipboard.SetText(s.Code); } catch { } }

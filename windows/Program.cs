@@ -5,6 +5,42 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--demo-icons")
+        {
+            // Writes the tray icon states, 4x enlarged on the taskbar colour, to the given folder.
+            var iconApp = new App();
+            iconApp.BuildIcons();
+            foreach (var (st, ic) in iconApp.icons)
+            {
+                using var bmp = ic.ToBitmap();
+                using var big = new System.Drawing.Bitmap(bmp.Width * 4, bmp.Height * 4);
+                using (var g = System.Drawing.Graphics.FromImage(big))
+                {
+                    g.Clear(System.Drawing.Color.FromArgb(0x20, 0x20, 0x20));
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    g.DrawImage(bmp, 0, 0, big.Width, big.Height);
+                }
+                big.Save(Path.Combine(args[1], $"icon-{st}.png"));
+            }
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "--demo-toast")
+        {
+            // Shows the switch notices once (for checking how they look).
+            var demo = new App();
+            demo.InitializeComponent();
+            demo.Startup += async (_, _) =>
+            {
+                var t = new ToastWindow();
+                t.Show("OnePlus Buds Pro 3 switched to this PC", "From Galaxy S26 Ultra", true, null);
+                await Task.Delay(2500);
+                t.Show("Couldn't switch Move 2 (SONOS 5472) to Galaxy S26 Ultra", "Galaxy S26 Ultra didn't connect them. Click to take them back.", false, null);
+                await Task.Delay(5000);
+                demo.Shutdown();
+            };
+            demo.Run();
+            return 0;
+        }
         if (args.Length > 0 && args[0].StartsWith("--") && args[0] != "--tray")
             return Cli.Run(args);
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\BlueHop.Show", out bool first);
@@ -61,6 +97,20 @@ static class Cli
                 return 0;
             case "--relay-sim":
                 return RelaySim(a.Length > 1 ? a[1] : "TEST-2345", a.Length > 2 ? a[2] : null);
+            case "--beacon-vector":
+                {
+                    var k = Net.KeyFor("abcd-2345"); var t = Ble.TagFor("abcd-2345");
+                    var want = new System.Text.Json.Nodes.JsonObject { ["type"] = "want", ["to"] = "phone1", ["id"] = "beef", ["h"] = "407218BEC6BF", ["force"] = true, ["auto"] = true };
+                    var hello = System.Text.Json.Nodes.JsonNode.Parse("{\"type\":\"hello\",\"playing\":true,\"call\":false,\"hs\":[{\"h\":\"74CA60245472\",\"c\":false},{\"h\":\"407218BEC6BF\",\"c\":true}]}")!.AsObject();
+                    var bw = Beacon.Encode(k, t, "pc1", 0x1234, want)!;
+                    var bh = Beacon.Encode(k, t, "pc1", 1, hello)!;
+                    Console.WriteLine(Convert.ToHexString(bw));
+                    Console.WriteLine(Convert.ToHexString(bh));
+                    // Round trip as the phone would see it.
+                    var back = Beacon.Decode(k, t, "phone1", bw, h => h == Convert.ToHexString(Ble.HashOf("pc1")) ? "pc1" : null, ["407218BEC6BF"]);
+                    Console.WriteLine(back?.ToJsonString());
+                    return 0;
+                }
             case "--vector":
                 Console.WriteLine(Net.Encode(Net.KeyFor("abcd-2345"), "{\"type\":\"hello\"}"));
                 Console.WriteLine(Relay.TopicFor("abcd-2345"));

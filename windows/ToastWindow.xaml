@@ -1,0 +1,24 @@
+<Window x:Class="BlueHop.ToastWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="BlueHop" Width="340" SizeToContent="Height"
+        ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True" WindowStyle="None" ShowActivated="False" Focusable="False"
+        Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" Opacity="0">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" ResizeBorderThickness="0" GlassFrameThickness="0,0,0,1" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+    <!-- A small "switched" notice above the taskbar, like the AirPods banner: icon + one line, gone after a few seconds. -->
+    <Grid Margin="14,12" Cursor="Hand">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <Border x:Name="Badge" Width="36" Height="36" CornerRadius="18" VerticalAlignment="Center" Margin="0,0,12,0">
+            <TextBlock x:Name="Glyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Foreground="White"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <TextBlock x:Name="TitleText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+            <TextBlock x:Name="BodyText" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+    </Grid>
+</Window>

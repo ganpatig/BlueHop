@@ -35,6 +35,28 @@ public sealed class Net : IDisposable
     public event Action<JsonObject, Via, IPEndPoint?>? Received;
     /// <summary>A path just came up: say hello on it now instead of at the next interval.</summary>
     public event Action? PathUp;
+    /// <summary>The MACs of this device's headphones (to read the headphone hashes in beacons).</summary>
+    public Func<IEnumerable<string>> LocalMacs = () => [];
+    // Sender hash (as in beacons) -> device id, for every device we've heard from or met before.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> idByHash = new();
+
+    string? IdOfHash(string hash)
+    {
+        if (idByHash.TryGetValue(hash, out var id)) return id;
+        foreach (var k in s.KnownPeers.Keys.ToArray()) idByHash.TryAdd(Convert.ToHexString(Ble.HashOf(k)), k);
+        return idByHash.TryGetValue(hash, out id) ? id : null;
+    }
+
+    void OnBeacon(byte[] b)
+    {
+        try
+        {
+            if (!s.UseBluetooth) return;
+            var m = Beacon.Decode(key, Ble.TagFor(s.Code), SelfId, b, IdOfHash, LocalMacs());
+            if (m != null) DeliverJson(m, Via.Bluetooth, null);
+        }
+        catch (Exception e) { Log.Write("beacon: " + e.Message); }
+    }
 
     public Net(Settings settings)
     {
@@ -48,6 +70,7 @@ public sealed class Net : IDisposable
         Relay = new Relay(p => Deliver(p, Via.Internet, null));
         Relay.StateChanged += () => { if (Relay.State == "Online") { lastRelayHello = DateTime.MinValue; PathUp?.Invoke(); } };
         Ble = new Ble(SelfId, p => Deliver(p, Via.Bluetooth, null));
+        Ble.BeaconHeard += OnBeacon;
         ApplySettings();
     }
 
@@ -89,15 +112,18 @@ public sealed class Net : IDisposable
     }
 
     /// <summary>
-    /// The "I'm here" message. Wi-Fi gets every one (cheap); Bluetooth every 5 s; the internet relay every 30 s,
-    /// because the free relay allows only a few messages a minute. A change goes everywhere straight away.
+    /// The "I'm here" message. Its short form is on air all the time as our Bluetooth beacon. Wi-Fi gets every one
+    /// (cheap); the Bluetooth connection every 30 s (only for names and headphone lists; the beacon carries the
+    /// state); the internet relay every 30 s, because the free relay allows only a few messages a minute.
+    /// A change goes everywhere straight away.
     /// </summary>
     public void Hello(JsonObject m, bool changed)
     {
+        Ble.SetBeaconState((JsonObject)m.DeepClone());
         var p = Pack(m);
         LanBroadcast(p);
         var now = DateTime.UtcNow;
-        if (changed || now - lastBleHello > TimeSpan.FromSeconds(5)) { lastBleHello = now; Ble.SendAll(p); }
+        if (changed || now - lastBleHello > TimeSpan.FromSeconds(30)) { lastBleHello = now; Ble.SendAll(p); }
         if (((changed && Relay.HasSpare) || now - lastRelayHello > TimeSpan.FromSeconds(30)) && Relay.Publish(p)) lastRelayHello = now;
     }
 
@@ -105,6 +131,7 @@ public sealed class Net : IDisposable
     public void Broadcast(JsonObject m)
     {
         var p = Pack(m);
+        Ble.QueueBeacon((JsonObject)m.DeepClone());
         LanBroadcast(p);
         Ble.SendAll(p);
         Relay.Publish(p);
@@ -115,6 +142,7 @@ public sealed class Net : IDisposable
     {
         m["to"] = to.Id;
         var p = Pack(m);
+        Ble.QueueBeacon((JsonObject)m.DeepClone());
         var bytes = Encoding.UTF8.GetBytes(p);
         if (!s.UseWifi) { }
         else if (to.Lan is { } ep && to.Fresh(Via.Wifi)) try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
@@ -168,8 +196,18 @@ public sealed class Net : IDisposable
         {
             var json = Decode(key, packet);
             if (json == null || JsonNode.Parse(json) is not JsonObject m) return;
+            DeliverJson(m, via, ep);
+        }
+        catch (Exception e) { Log.Write("recv: " + e.Message); }
+    }
+
+    void DeliverJson(JsonObject m, Via via, IPEndPoint? ep)
+    {
+        try
+        {
             var from = (string?)m["from"];
             if (from == null || from == SelfId) return;
+            idByHash[Convert.ToHexString(Ble.HashOf(from))] = from;
             if ((string?)m["to"] is { } to && to != SelfId) return;
             long ts = (long?)m["ts"] ?? 0;
             if (Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ts) > 120_000) return;

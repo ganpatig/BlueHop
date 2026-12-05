@@ -68,7 +68,8 @@ class MainActivity : ComponentActivity() {
             setBluetooth = { on: Boolean -> prefs.edit().putBoolean("useBluetooth", on).apply(); HopService.start(this, HopService.ACTION_PATHS); tick++ },
             setInternet = { on: Boolean -> prefs.edit().putBoolean("useInternet", on).apply(); HopService.start(this, HopService.ACTION_PATHS); tick++ },
             saveCode = { c: String ->
-                prefs.edit().putString("code", c.trim()).apply()
+                // A new group: forget the devices met with the old code.
+                prefs.edit().putString("code", c.trim()).remove("knownPeers").apply()
                 ensurePermission { HopService.start(this, HopService.ACTION_CODE) }
                 tick++
             },

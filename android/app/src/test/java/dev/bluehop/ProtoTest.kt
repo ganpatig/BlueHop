@@ -34,5 +34,23 @@ class ProtoTest {
         assertEquals("FD6120DF", BleLink.hex(BleLink.hashOf("testpc000001")))
     }
 
+    // From BlueHop.exe --beacon-vector.
+    @Test fun beaconMatchesWindows() {
+        val k = Proto.keyFor("abcd-2345"); val t = BleLink.tagFor("abcd-2345")
+        val want = org.json.JSONObject().put("type", "want").put("to", "phone1").put("id", "beef").put("h", "407218BEC6BF").put("force", true).put("auto", true)
+        val hello = org.json.JSONObject("{\"type\":\"hello\",\"playing\":true,\"call\":false,\"hs\":[{\"h\":\"74CA60245472\",\"c\":false},{\"h\":\"407218BEC6BF\",\"c\":true}]}")
+        val bw = Beacon.encode(k, t, "pc1", 0x1234, want)!!
+        assertEquals("2C5279343A4ACB76341231B3788A13EFBEEAEB4D9C87ADDB", BleLink.hex(bw))
+        assertEquals("2C5279343A4ACB7601000001EAEB4D0000000000FF8F772B", BleLink.hex(Beacon.encode(k, t, "pc1", 1, hello)!!))
+        val pc = BleLink.hex(BleLink.hashOf("pc1"))
+        val back = Beacon.decode(k, t, "phone1", bw, { if (it == pc) "pc1" else null }, listOf("407218BEC6BF"))!!
+        assertEquals("want", back.getString("type")); assertEquals("pc1", back.getString("from"))
+        assertEquals("phone1", back.getString("to")); assertEquals("beef", back.getString("id"))
+        assertEquals("407218BEC6BF", back.getString("h")); assertEquals(true, back.getBoolean("auto"))
+        // Tampered or wrong pair code: rejected.
+        assertNull(Beacon.decode(k, t, "phone1", bw.copyOf().also { it[11] = 0 }, { "pc1" }, emptyList()))
+        assertNull(Beacon.decode(Proto.keyFor("abcd-2346"), t, "phone1", bw, { "pc1" }, emptyList()))
+    }
+
     @Test fun macFormat() = assertEquals("407218BEC6BF", Proto.mac("40:72:18:be:c6:bf"))
 }

@@ -15,20 +15,25 @@ to both devices, and BlueHop just pauses the other device so the headphones foll
 
 ## How it works
 
-Every device runs BlueHop, and the devices reach each other three ways at once, using whichever works:
+Every device runs BlueHop, and the devices reach each other three ways at once. Bluetooth is the main one, the
+same idea Apple uses for AirPods (Continuity: short Bluetooth LE advertisements that nearby devices simply hear,
+with iCloud as the fallback); Wi-Fi and the internet are backups:
 
 | Path | When it's used | Speed |
 |---|---|---|
-| **Same Wi-Fi / network** | Devices on one network (UDP port 47810) | Fastest |
-| **Bluetooth LE between your devices** | No shared network but the devices are near each other (e.g. a train, a plane, café Wi-Fi that blocks devices) | Fast |
-| **Internet relay** | Different networks, phone on mobile data, anywhere with internet | About 1 s extra |
+| **Bluetooth between your devices** (main) | Devices near each other; works with no network at all | Fast, no connection to set up |
+| **Same Wi-Fi / network** (backup) | Devices on one network (UDP port 47810) | Fast |
+| **Internet relay** (backup) | Different networks, phone on mobile data, anywhere with internet | About 1 s extra |
 
 Every message is signed with your **pair code** (HMAC-SHA256), so other people's BlueHop devices are ignored. A
-message goes out on every available path and the receiver drops the copies.
+message goes out on every available path and the receiver drops the copies. Each device in the list shows a ✓ or ✗
+for Bluetooth, Wi-Fi and Internet, so you can see which ways it is reachable right now.
 
-* Bluetooth: each device advertises the BlueHop service with a 4-byte group tag derived from the pair code (only your
-  devices recognise it) and receives messages through a GATT characteristic. Some older PC Bluetooth adapters can
-  only send this way ("Send only" in Settings).
+* Bluetooth beacons: each device constantly advertises a 24-byte signed beacon (manufacturer data) saying whether
+  it is playing, on a call, and which headphones it has. A handoff ("I want them", "released", "busy") is put in the
+  beacon for 5 s. Nothing has to connect, so there is nothing to fail; every nearby device in the group just hears it.
+  The format is in `windows/Beacon.cs` (identical in `Beacon.kt`). Devices also keep a GATT link for the full status
+  (device names, headphone lists) every 30 s. Some older PC Bluetooth adapters can only send ("Send only" in Settings).
 * Internet: the devices meet on an [ntfy](https://ntfy.sh) topic named from a hash of the pair code. Every message is
   AES-256-GCM encrypted with a key from the pair code, so the relay only sees ciphertext; messages are sent with
   `Cache: no` so the server doesn't keep them. The free ntfy.sh server allows a few messages a minute, so status
@@ -42,6 +47,19 @@ message goes out on every available path and the receiver drops the copies.
 | A call starts on the phone (ringing or in a call), or on the PC (an app opens the microphone: Teams, Zoom, WhatsApp…) | That device takes the headphones and the other one pauses |
 | A call is already going on one device when something starts on the other (a second call, a video) | The ongoing call keeps the headphones. The other device shows a quiet "is on a call" notice; tapping it takes them anyway |
 | Tray-icon click / "Headphones here" Quick Settings tile | Take them now |
+
+After every switch a small pop-up (Windows, bottom right) or notification (Android) says whether it worked
+("Buds switched to this PC" ✓ or "Couldn't switch …" ✗) and disappears after 4 s.
+
+The tray icon / status-bar icon shows the state on its own:
+
+| Icon | Meaning |
+|---|---|
+| Headphones with a green ✓ | Headphones are connected here |
+| Faded headphones with a blue → | Headphones are on another of your devices |
+| Amber circling arrows | Switching right now |
+| Faded headphones with a red ! | Can't reach any of your other devices |
+| Faded headphones | No headphones connected anywhere |
 
 * **Windows** connects and disconnects headphones the same way the Connect/Disconnect buttons in Windows Settings
   do (the Bluetooth audio driver's one-shot reconnect/disconnect property). Some drivers ignore that request; Intel's
@@ -59,14 +77,17 @@ message goes out on every available path and the receiver drops the copies.
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.4.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.5.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.4.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.5.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
+
+**More PCs:** every device in a group shares one pair code. On the second laptop open Settings → *Join your other
+devices*, type the code shown on the first PC (or on the phone) and click **Join**.
 
 The headphones must be paired with every device (once, in normal Bluetooth settings). The devices don't need to share
 a network: nearby devices also talk over Bluetooth, and any devices with internet talk through the relay.
@@ -86,6 +107,6 @@ a network: nearby devices also talk over Bluetooth, and any devices with interne
 * Android (Jetpack Compose, Material 3): `cd android && ./gradlew assembleDebug :app:testDebugUnitTest`.
   `adb shell am start -n dev.bluehop/.MainActivity --ez demo true` shows sample data for screenshots.
 * Android unit tests check the packet format
-  against a vector produced by `BlueHop.exe --vector`.
+  and the Bluetooth beacon against vectors produced by `BlueHop.exe --vector` and `--beacon-vector`.
 
 Logs: `%LOCALAPPDATA%\BlueHop\bluehop.log` on Windows, `adb logcat -s BlueHop` on Android.

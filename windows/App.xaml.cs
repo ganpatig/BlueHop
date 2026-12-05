@@ -12,7 +12,7 @@ public partial class App : Application
     FlyoutWindow flyout = null!;
     SettingsWindow? settingsWin;
     Action? toastAction;
-    Drawing.Icon? iconOn, iconOff;
+    ToastWindow? toast;
     bool lastDark;
 
     public void Start(bool firstRunUi, EventWaitHandle showSignal, bool openFlyout = false)
@@ -21,7 +21,7 @@ public partial class App : Application
         hub = new Hub(s);
         flyout = new FlyoutWindow(s, hub, OpenSettings);
         BuildIcons();
-        icon = new Forms.NotifyIcon { Icon = iconOff, Visible = true, Text = "BlueHop" };
+        icon = new Forms.NotifyIcon { Icon = icons[TrayState.Idle], Visible = true, Text = "BlueHop" };
         icon.MouseUp += (_, e) =>
         {
             if (e.Button == Forms.MouseButtons.Left) flyout.Toggle();
@@ -29,7 +29,8 @@ public partial class App : Application
         };
         icon.BalloonTipClicked += (_, _) => { var a = toastAction; toastAction = null; if (a != null) a(); else flyout.Toggle(); };
         hub.Changed += () => Dispatcher.BeginInvoke(Refresh);
-        hub.Notify += (t, b, a) => Dispatcher.BeginInvoke(() => { toastAction = a; icon.ShowBalloonTip(5000, t, b, Forms.ToolTipIcon.None); });
+        // Short notices pop up above the taskbar and go away on their own (nothing piles up in the notification center).
+        hub.Notify += (t, b, ok, a) => Dispatcher.BeginInvoke(() => (toast ??= new ToastWindow()).Show(t, b, ok, a));
 
         // A second launch (Start menu, desktop shortcut) opens the settings of the running copy.
         new Thread(() => { while (showSignal.WaitOne()) Dispatcher.BeginInvoke(OpenSettings); }) { IsBackground = true }.Start();
@@ -49,9 +50,9 @@ public partial class App : Application
     void Refresh()
     {
         if (Theme.TaskbarDark != lastDark) { BuildIcons(); }
-        var connected = hub.Selected?.Connected == true;
-        icon.Icon = connected ? iconOn : iconOff;
-        var t = "BlueHop\n" + hub.Status;
+        var state = CurrentState(out var tip);
+        icon.Icon = icons[state];
+        var t = "BlueHop: " + tip;
         icon.Text = t.Length > 127 ? t[..127] : t;
         if (flyout.IsVisible) flyout.Refresh();
         settingsWin?.Refresh();
@@ -107,15 +108,43 @@ public partial class App : Application
     }
 
     /// <summary>Tray icon: the Segoe Fluent headphone glyph in the taskbar's text colour, with an accent dot when connected here.</summary>
-    void BuildIcons()
+    /// <summary>What the tray icon shows, readable without opening anything.</summary>
+    internal enum TrayState { Here, Elsewhere, Switching, Alone, Idle }
+    internal readonly Dictionary<TrayState, Drawing.Icon> icons = new();
+
+    internal void BuildIcons()
     {
         lastDark = Theme.TaskbarDark;
+        foreach (var i in icons.Values) i.Dispose();
+        icons.Clear();
         var fg = lastDark ? Drawing.Color.White : Drawing.Color.Black;
-        iconOff = Glyph(fg, null);
-        iconOn = Glyph(fg, Drawing.Color.FromArgb(0x4C, 0xC2, 0xFF));
+        var dim = Drawing.Color.FromArgb(150, fg);
+        const string Headphones = "\uE7F6", Sync = "\uE895", Check = "\uE73E", Arrow = "\uE72A", Bang = "!";
+        // Here: headphones + green check. On another device: faded headphones + blue arrow (they went over there).
+        // Switching: sync arrows in amber. Can't reach your other devices: faded headphones + red "!". Nothing: faded.
+        icons[TrayState.Here] = Glyph(Headphones, fg, Drawing.Color.FromArgb(0x10, 0x9E, 0x4A), Check);
+        icons[TrayState.Elsewhere] = Glyph(Headphones, dim, Drawing.Color.FromArgb(0x00, 0x78, 0xD4), Arrow);
+        icons[TrayState.Switching] = Glyph(Sync, Drawing.Color.FromArgb(0xFF, 0xB9, 0x00), null, null);
+        icons[TrayState.Alone] = Glyph(Headphones, dim, Drawing.Color.FromArgb(0xD1, 0x34, 0x38), Bang);
+        icons[TrayState.Idle] = Glyph(Headphones, dim, null, null);
     }
 
-    static Drawing.Icon Glyph(Drawing.Color fg, Drawing.Color? dot)
+    TrayState CurrentState(out string tip)
+    {
+        var h = hub.Selected;
+        var name = h?.Name ?? "Headphones";
+        bool someoneKnown = hub.AllPeers.Count > 0, someoneHere = hub.Peers.Count > 0;
+        var auto = s.Auto ? "" : "\nAutomatic switching is off";
+        if (h == null) { tip = "No headphones paired with this PC"; return TrayState.Idle; }
+        if (hub.Busy) { tip = $"Switching {name}…"; return TrayState.Switching; }
+        if (h.Connected) { tip = $"{name}: on this PC" + auto; return TrayState.Here; }
+        if (hub.OwnerOf(h.Mac) is { } o) { tip = $"{name}: on {o.Name}" + auto; return TrayState.Elsewhere; }
+        if (someoneKnown && !someoneHere) { tip = $"{name}: not connected\nCan't reach your other devices"; return TrayState.Alone; }
+        tip = $"{name}: not connected" + auto;
+        return TrayState.Idle;
+    }
+
+    static Drawing.Icon Glyph(string glyph, Drawing.Color fg, Drawing.Color? badge, string? badgeGlyph)
     {
         int size = (int)Math.Round(16 * Forms.Screen.PrimaryScreen!.Bounds.Width / (double)SystemParameters.PrimaryScreenWidth);
         size = Math.Clamp(size, 16, 64);
@@ -124,15 +153,22 @@ public partial class App : Application
         {
             g.TextRenderingHint = Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using var font = new Drawing.Font("Segoe Fluent Icons", size * 0.78f, Drawing.GraphicsUnit.Pixel);
-            using var brush = new Drawing.SolidBrush(fg);
             var sf = new Drawing.StringFormat { Alignment = Drawing.StringAlignment.Center, LineAlignment = Drawing.StringAlignment.Center };
-            g.DrawString("", font, brush, new Drawing.RectangleF(0, 0, size, size), sf);
-            if (dot is { } c)
+            using (var font = new Drawing.Font("Segoe Fluent Icons", size * 0.78f, Drawing.GraphicsUnit.Pixel))
+            using (var brush = new Drawing.SolidBrush(fg))
+                g.DrawString(glyph, font, brush, new Drawing.RectangleF(0, 0, size, size), sf);
+            if (badge is { } c)
             {
-                float d = size * 0.42f;
-                using var b = new Drawing.SolidBrush(c);
-                g.FillEllipse(b, size - d, size - d, d, d);
+                float d = size * 0.56f;
+                var r = new Drawing.RectangleF(size - d, size - d, d, d);
+                using (var b = new Drawing.SolidBrush(c)) g.FillEllipse(b, r);
+                if (badgeGlyph != null)
+                {
+                    bool text = badgeGlyph == "!";
+                    using var bf = text ? new Drawing.Font("Segoe UI", d * 0.78f, Drawing.FontStyle.Bold, Drawing.GraphicsUnit.Pixel)
+                                        : new Drawing.Font("Segoe Fluent Icons", d * 0.62f, Drawing.GraphicsUnit.Pixel);
+                    g.DrawString(badgeGlyph, bf, Drawing.Brushes.White, r, sf);
+                }
             }
         }
         return Drawing.Icon.FromHandle(bmp.GetHicon());

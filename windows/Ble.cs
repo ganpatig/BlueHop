@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
@@ -41,6 +42,20 @@ public sealed class Ble : IDisposable
 
     public string State { get; private set; } = "Off";
     public event Action? StateChanged;
+    /// <summary>A BlueHop beacon (24 bytes, our group tag) was heard.</summary>
+    public event Action<byte[]>? BeaconHeard;
+
+    // ---- beacon (connectionless) ----
+    byte[] key = new byte[32];
+    ushort beaconSeq = (ushort)Random.Shared.Next(0x10000);
+    JsonObject? stateMsg;
+    byte[]? statePayload;
+    readonly Queue<JsonObject> beaconQueue = new();
+    (byte[] payload, DateTime since)? showing;
+    byte[]? advertised;
+    System.Threading.Timer? beaconTimer;
+    /// <summary>How long a message beacon stays on air: phones scan in ~1 s windows every ~4 s.</summary>
+    static readonly TimeSpan HoldMessage = TimeSpan.FromSeconds(5);
 
     public Ble(string selfId, Action<string> deliver)
     {
@@ -58,6 +73,8 @@ public sealed class Ble : IDisposable
     {
         enabled = on;
         tag = TagFor(code);
+        key = Net.KeyFor(code);
+        lock (beaconQueue) { statePayload = null; beaconQueue.Clear(); showing = null; advertised = null; }
         nearby.Clear();
         _ = Restart();
     }
@@ -87,21 +104,12 @@ public sealed class Ble : IDisposable
                 WriteProtectionLevel = GattProtectionLevel.Plain,
             });
             ch.Characteristic.WriteRequested += OnWrite;
-            // The GATT server's own advertisement: flags + 128-bit UUID + 128-bit service data don't fit the 31-byte
-            // packet, so the service data ends up in the scan response, which phones don't always get or filter on.
-            // A second, compact advertisement carries just the service data. It may come from another (random)
-            // address than the GATT server; the phone tries every address it heard for this PC.
+            // The GATT server's own advertisement (for the connection-based link). Flags + 128-bit UUID + service data
+            // overflow 31 bytes, so the service data rides in the scan response; the beacon below also says who we are,
+            // and phones try every address they heard for this PC.
             byte[] sd0 = [.. tag, .. selfHash];
             provider.StartAdvertising(new GattServiceProviderAdvertisingParameters { IsConnectable = true, IsDiscoverable = true, ServiceData = sd0.AsBuffer() });
-            var adv = new BluetoothLEAdvertisement();
-            byte[] sd = [.. ServiceUuid.ToByteArray(bigEndian: true).Reverse(), .. tag, .. selfHash];
-            adv.DataSections.Add(new BluetoothLEAdvertisementDataSection(0x21, sd.AsBuffer()));
-            publisher = new BluetoothLEAdvertisementPublisher(adv);
-            publisher.StatusChanged += (p, e) =>
-            {
-                if (e.Status == BluetoothLEAdvertisementPublisherStatus.Aborted) Log.Write($"ble advertise: {e.Error}");
-            };
-            publisher.Start();
+            beaconTimer ??= new System.Threading.Timer(_ => BeaconTick(), null, 0, 500);
             SetState("On");
         }
         catch (Exception e) { Log.Write("ble: " + e.Message); SetState("Bluetooth is off"); }
@@ -116,12 +124,79 @@ public sealed class Ble : IDisposable
         provider = null;
         try { publisher?.Stop(); } catch { }
         publisher = null;
+        advertised = null;
         foreach (var l in links.Values) try { l.Service.Device.Dispose(); } catch { }
         links.Clear();
     }
 
+    /// <summary>Our current state (from the hello message); goes on air whenever no message beacon is showing.</summary>
+    public void SetBeaconState(JsonObject hello)
+    {
+        if (!enabled) return;
+        lock (beaconQueue)
+        {
+            // Same content: keep the same beacon (receivers drop repeats by seq).
+            var probe = Beacon.Encode(key, tag, selfId, 0, hello);
+            var old = stateMsg == null ? null : Beacon.Encode(key, tag, selfId, 0, stateMsg);
+            if (statePayload != null && probe != null && old != null && probe.AsSpan(10, 10).SequenceEqual(old.AsSpan(10, 10))) return;
+            stateMsg = hello;
+            statePayload = Beacon.Encode(key, tag, selfId, ++beaconSeq, hello);
+        }
+    }
+
+    /// <summary>A handoff message: on air for a few seconds, then the next one, then our state again.</summary>
+    public void QueueBeacon(JsonObject m)
+    {
+        if (!enabled) return;
+        lock (beaconQueue)
+        {
+            if (beaconQueue.Count > 8) beaconQueue.Dequeue();
+            beaconQueue.Enqueue(m);
+        }
+        BeaconTick();
+    }
+
+    void BeaconTick()
+    {
+        try
+        {
+            if (!enabled || State != "On") return;
+            byte[]? want;
+            lock (beaconQueue)
+            {
+                if (showing is { } sh && DateTime.UtcNow - sh.since < HoldMessage) want = sh.payload;
+                else if (beaconQueue.TryDequeue(out var m) && Beacon.Encode(key, tag, selfId, ++beaconSeq, m) is { } p)
+                {
+                    showing = (p, DateTime.UtcNow);
+                    want = p;
+                }
+                else { showing = null; want = statePayload; }
+                if (want == null || (advertised != null && want.SequenceEqual(advertised))) return;
+                advertised = want;
+            }
+            // Windows can't change a running advertisement: replace it.
+            try { publisher?.Stop(); } catch { }
+            var adv = new BluetoothLEAdvertisement();
+            adv.ManufacturerData.Add(new BluetoothLEManufacturerData(Beacon.Company, want.AsBuffer()));
+            var pub = new BluetoothLEAdvertisementPublisher(adv);
+            pub.StatusChanged += (p, e) =>
+            {
+                if (e.Status == BluetoothLEAdvertisementPublisherStatus.Aborted) { Log.Write($"ble beacon: {e.Error}"); lock (beaconQueue) advertised = null; }
+            };
+            pub.Start();
+            publisher = pub;
+        }
+        catch (Exception e) { Log.Write("ble beacon: " + e.Message); lock (beaconQueue) advertised = null; }
+    }
+
     void OnAdvertisement(BluetoothLEAdvertisementWatcher w, BluetoothLEAdvertisementReceivedEventArgs e)
     {
+        foreach (var md in e.Advertisement.ManufacturerData)
+        {
+            if (md.CompanyId != Beacon.Company || md.Data.Length != Beacon.Size) continue;
+            var b = md.Data.ToArray();
+            if (b.AsSpan(0, 4).SequenceEqual(tag)) BeaconHeard?.Invoke(b);
+        }
         foreach (var sec in e.Advertisement.DataSections)
         {
             if (sec.DataType != 0x21 || sec.Data.Length < 16 + 8) continue; // service data, 128-bit UUID
@@ -269,5 +344,5 @@ public sealed class Ble : IDisposable
         catch (Exception e) { Log.Write("ble read: " + e.Message); }
     }
 
-    public void Dispose() => Stop();
+    public void Dispose() { beaconTimer?.Dispose(); Stop(); }
 }

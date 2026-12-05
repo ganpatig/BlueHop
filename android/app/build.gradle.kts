@@ -15,8 +15,8 @@ android {
         // restart is the only way a normal app can make the phone let go of / reconnect headphones on
         // Android 13+. Sideload-only for that reason (Google Play requires a newer target).
         targetSdk = 32
-        versionCode = 7
-        versionName = "0.4.1"
+        versionCode = 8
+        versionName = "0.5.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -41,6 +41,7 @@ class Peer(val id: String) {
     @Volatile var lan: InetAddress? = null
     @Volatile var headsets: Map<String, Pair<String, Boolean>> = emptyMap()
     @Volatile var playing = false
+    @Volatile var call = false
     @Volatile var lastWifi = -1_000_000L
     @Volatile var lastBluetooth = -1_000_000L
     @Volatile var lastInternet = -1_000_000L
@@ -56,8 +57,11 @@ class Peer(val id: String) {
         }
     }
     val online get() = fresh(Via.WIFI) || fresh(Via.BLUETOOTH) || fresh(Via.INTERNET)
-    /** The fastest path that reaches this device right now. */
-    val best get() = if (fresh(Via.WIFI)) Via.WIFI else if (fresh(Via.BLUETOOTH)) Via.BLUETOOTH else Via.INTERNET
+    /**
+     * The main path that reaches this device right now: Bluetooth first (like Apple devices: no network needed, and
+     * only devices actually near each other), then Wi-Fi, then the internet relay. Messages still go on every path.
+     */
+    val best get() = if (fresh(Via.BLUETOOTH)) Via.BLUETOOTH else if (fresh(Via.WIFI)) Via.WIFI else Via.INTERNET
 }
 
 /**
@@ -127,7 +131,7 @@ class HopService : Service() {
             if (relay.state == "Online") { lastRelayHello = 0L; flows.execute { sendHello(true) } }
             listener?.invoke()
         })
-        ble = BleLink(this, selfId, { deliver(it, Via.BLUETOOTH, null) }, { listener?.invoke() })
+        ble = BleLink(this, selfId, { deliver(it, Via.BLUETOOTH, null) }, { listener?.invoke() }, ::onBeacon)
         applyPaths()
         instance = this // only now: the screens read relay/ble state through it
         ticker.scheduleWithFixedDelay({ runCatching { tick() }.onFailure { Log.w(TAG, "tick", it) } }, 0, 300, TimeUnit.MILLISECONDS)
@@ -168,6 +172,16 @@ class HopService : Service() {
     fun localHeadsets() = local
     fun peers() = peers.values.filter { it.online && it.name.isNotEmpty() }
 
+    /** Every device met with this pair code, reachable right now or not (for the device list). */
+    fun allPeers(): List<Peer> {
+        val list = peers.values.filter { it.name.isNotEmpty() }.toMutableList()
+        val kp = knownPeers()
+        kp.keys().forEach { id ->
+            if (!peers.containsKey(id)) list += Peer(id).apply { name = kp.getJSONObject(id).optString("name"); plat = kp.getJSONObject(id).optString("plat") }
+        }
+        return list.sortedWith(compareByDescending<Peer> { it.online }.thenBy { it.name })
+    }
+
     /** Pair code or Bluetooth / internet switches changed. */
     private fun applyPaths() {
         useWifi = prefs.getBoolean("useWifi", true)
@@ -195,16 +209,37 @@ class HopService : Service() {
         updateStatus()
     }
 
+    /** What the status bar icon shows, so it's readable without opening anything. */
+    private enum class Shown(val icon: Int) {
+        HERE(R.drawable.ic_state_here), AWAY(R.drawable.ic_state_away), SWITCHING(R.drawable.ic_state_switching),
+        ALONE(R.drawable.ic_state_alone), IDLE(R.drawable.ic_state_idle)
+    }
+    @Volatile private var shown = Shown.IDLE
+
     private fun updateStatus() {
         val h = selected()
+        val handing = !bt.enabled && prefs.getBoolean("btOffForHandoff", false)
+        val owner = h?.let { ownerOf(it.mac) }
+        val alone = peers().isEmpty() && knownPeers().length() > 0
         val st = when {
-            !bt.enabled && prefs.getBoolean("btOffForHandoff", false) -> "Handing headphones over…"
+            handing -> "Handing headphones over…"
             h == null -> "Pair your headphones with this phone first"
-            h.connected -> "${h.name}: connected here"
-            else -> ownerOf(h.mac)?.let { "${h.name}: on ${it.name}" } ?: "${h.name}: not connected"
+            working.get() -> "Switching ${h.name}…"
+            h.connected -> "${h.name}: on this phone"
+            owner != null -> "${h.name}: on ${owner.name}"
+            alone -> "${h.name}: not connected · can't reach your other devices"
+            else -> "${h.name}: not connected"
         }
-        if (st != status) {
+        val sh = when {
+            handing || (h != null && working.get()) -> Shown.SWITCHING
+            h?.connected == true -> Shown.HERE
+            owner != null -> Shown.AWAY
+            alone -> Shown.ALONE
+            else -> Shown.IDLE
+        }
+        if (st != status || sh != shown) {
             status = st
+            shown = sh
             getSystemService(NotificationManager::class.java).notify(1, statusNotification())
             HopTile.refresh(this)
         }
@@ -217,6 +252,7 @@ class HopService : Service() {
         val sustained = loud.count { it } >= 5
         if (sustained) lastLoud = SystemClock.elapsedRealtime() else lastQuiet = SystemClock.elapsedRealtime()
         if (ticks % 3 == 1) refresh()
+        else if (ticks % 3 == 2) updateStatus()
         if (ticks % 7 == 1) sendHello()
 
         val mode = audio.mode
@@ -287,7 +323,10 @@ class HopService : Service() {
             // are nearby and free (another device just let go of them) or the user asked for them by hand.
             val mayRestart = released || (force && !call && !auto)
             setStatus("Connecting ${h.name}…")
-            if (connectLocal(h.mac, mayRestart)) { if (!auto && !call) alert("${h.name} connected", "Audio now plays on this phone.", null, quiet = true) }
+            updateStatus()
+            // Every switch says how it went, briefly. Only the quiet retries for headphones nobody has stay silent.
+            if (connectLocal(h.mac, mayRestart)) notice("${h.name} switched to this phone", owners.firstOrNull()?.let { "From ${it.name}" } ?: "Connected", true)
+            else if (owners.isNotEmpty() && !mayRestart) notice("Couldn't switch ${h.name} to this phone", "They didn't connect. Tap to try again.", false, requestIntent())
             else if (mayRestart) alert("Tap to connect ${h.name}", "Your phone wouldn't connect them by itself. Tap to open Bluetooth settings.",
                 PendingIntent.getActivity(this, 3, Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE))
         } catch (e: Exception) {
@@ -399,12 +438,37 @@ class HopService : Service() {
             release(mac, p)
         }
         lostAt = SystemClock.elapsedRealtime()
-        alert("${mine.name} moved to ${p.name}", "Playback here was paused. Tap to take them back.", requestIntent(), quiet = true)
+        // Say how it went once the other device reports them (its beacon or hello says so within seconds).
+        waitFor(15_000) { p.has(mac) }
+        if (p.has(mac)) notice("${mine.name} switched to ${p.name}", "Playback here was paused. Tap to take them back.", true, requestIntent())
+        else notice("Couldn't switch ${mine.name} to ${p.name}", "${p.name} didn't connect them. Tap to take them back.", false, requestIntent())
     }
 
     // ---------- network ----------
 
-    private fun newId() = java.util.UUID.randomUUID().toString().replace("-", "")
+    // Short, so it fits in a Bluetooth beacon.
+    private fun newId() = Beacon.newRequestId()
+
+    // ---------- Bluetooth beacons ----------
+
+    /** Sender hash (as in beacons) -> device id, for devices heard from or met before. */
+    private val idByHash = ConcurrentHashMap<String, String>()
+
+    private fun knownPeers(): JSONObject = runCatching { JSONObject(prefs.getString("knownPeers", "{}")!!) }.getOrDefault(JSONObject())
+
+    private fun idOfHash(hash: String): String? {
+        idByHash[hash]?.let { return it }
+        knownPeers().keys().forEach { idByHash.putIfAbsent(BleLink.hex(BleLink.hashOf(it)), it) }
+        return idByHash[hash]
+    }
+
+    private fun onBeacon(b: ByteArray) {
+        runCatching {
+            if (!prefs.getBoolean("useBluetooth", true)) return
+            val m = Beacon.decode(key, BleLink.tagFor(prefs.getString("code", "")!!), selfId, b, ::idOfHash, local.map { it.mac }) ?: return
+            deliverJson(m, Via.BLUETOOTH, null)
+        }.onFailure { Log.w(TAG, "beacon", it) }
+    }
 
     private fun pack(m: JSONObject) =
         Proto.encode(key, m.put("v", 1).put("from", selfId).put("seq", seq.incrementAndGet()).put("ts", System.currentTimeMillis()).toString())
@@ -431,6 +495,7 @@ class HopService : Service() {
     /** To one device, on every path that reaches it (the receiver drops the copies). */
     fun send(m: JSONObject, to: Peer) {
         val p = pack(m.put("to", to.id))
+        ble.queueBeacon(JSONObject(m.toString()))
         val lan = to.lan
         if (lan != null && to.fresh(Via.WIFI)) { val b = p.toByteArray(); flows.execute { sendRaw(b, lan) } } else lanBroadcast(p)
         ble.send(to.id, p)
@@ -440,6 +505,7 @@ class HopService : Service() {
     /** To everyone, on every path. */
     fun broadcast(m: JSONObject) {
         val p = pack(m)
+        ble.queueBeacon(JSONObject(m.toString()))
         lanBroadcast(p)
         ble.sendAll(p)
         relay.publish(p)
@@ -450,10 +516,14 @@ class HopService : Service() {
         if (socket == null) return
         val hs = JSONArray()
         local.forEach { hs.put(JSONObject().put("h", it.mac).put("n", it.name).put("c", it.connected)) }
-        val p = pack(JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere).put("call", inCall).put("hs", hs))
+        val hello = JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere).put("call", inCall).put("hs", hs)
+        // The short form is on air all the time as our Bluetooth beacon; the Bluetooth connection only carries the
+        // full hello (names, headphone lists) every 30 s.
+        ble.setBeaconState(JSONObject(hello.toString()))
+        val p = pack(hello)
         lanBroadcast(p)
         val now = SystemClock.elapsedRealtime()
-        if (changed || now - lastBleHello > 5000) { lastBleHello = now; ble.sendAll(p) }
+        if (changed || now - lastBleHello > 30_000) { lastBleHello = now; ble.sendAll(p) }
         if (((changed && relay.hasSpare) || now - lastRelayHello > 30_000) && relay.publish(p)) lastRelayHello = now
     }
 
@@ -474,9 +544,15 @@ class HopService : Service() {
     private fun deliver(packet: String, via: Via, from: InetAddress?) {
         runCatching {
             val json = Proto.decode(key, packet) ?: return
-            val m = JSONObject(json)
+            deliverJson(JSONObject(json), via, from)
+        }.onFailure { Log.w(TAG, "recv", it) }
+    }
+
+    private fun deliverJson(m: JSONObject, via: Via, from: InetAddress?) {
+        runCatching {
             val id = m.optString("from")
             if (id.isEmpty() || id == selfId) return
+            idByHash[BleLink.hex(BleLink.hashOf(id))] = id
             if (m.has("to") && m.optString("to") != selfId) return
             if (Math.abs(System.currentTimeMillis() - m.optLong("ts")) > 120_000) return
             val p = peers.getOrPut(id) { Peer(id) }
@@ -498,11 +574,28 @@ class HopService : Service() {
 
     private fun handle(m: JSONObject, p: Peer, via: Via) {
         when (m.optString("type")) {
-            "hello" -> {
-                val isNew = p.name.isEmpty()
+            "hello" -> if (m.optBoolean("partial")) {
+                // A Bluetooth beacon: only the state.
+                if (p.name.isEmpty()) knownPeers().optJSONObject(p.id)?.let { p.name = it.optString("name"); p.plat = it.optString("plat") }
+                if (p.name.isEmpty()) p.name = "Nearby device"
+                p.playing = m.optBoolean("playing")
+                p.call = m.optBoolean("call")
+                val hc = m.optString("hc").ifEmpty { null }
+                val hs = p.headsets.mapValues { it.value.first to false }.toMutableMap()
+                if (hc != null) hs[hc] = (hs[hc]?.first ?: local.firstOrNull { it.mac == hc }?.name ?: "") to true
+                p.headsets = hs
+                updateStatus()
+            } else {
+                val isNew = p.name.isEmpty() || p.name == "Nearby device"
                 p.name = m.optString("name", "Device")
                 p.plat = m.optString("plat")
                 p.playing = m.optBoolean("playing")
+                p.call = m.optBoolean("call")
+                val kp = knownPeers()
+                if (kp.optJSONObject(p.id)?.optString("name") != p.name) {
+                    kp.put(p.id, JSONObject().put("name", p.name).put("plat", p.plat))
+                    prefs.edit().putString("knownPeers", kp.toString()).apply()
+                }
                 val arr = m.optJSONArray("hs") ?: JSONArray()
                 p.headsets = (0 until arr.length()).associate {
                     val o = arr.getJSONObject(it)
@@ -529,7 +622,13 @@ class HopService : Service() {
 
     private fun createChannels() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("status", "Running", NotificationManager.IMPORTANCE_MIN))
+        // "Low" (not "min") so the status icon shows in the status bar; it changes with the state.
+        nm.deleteNotificationChannel("status")
+        nm.createNotificationChannel(NotificationChannel("state", "Headphones status", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        // Short pop-up after each switch: heads-up, silent, gone after 4 s.
+        nm.createNotificationChannel(NotificationChannel("switch", "Switch results", NotificationManager.IMPORTANCE_HIGH).apply {
+            setSound(null, null); enableVibration(false); setShowBadge(false)
+        })
         nm.createNotificationChannel(NotificationChannel("alerts", "Headphone handoffs", NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel("info", "Handoff results", NotificationManager.IMPORTANCE_LOW))
     }
@@ -538,14 +637,36 @@ class HopService : Service() {
         Intent(this, HopService::class.java).setAction(ACTION_REQUEST), PendingIntent.FLAG_IMMUTABLE)
 
     private fun statusNotification(): Notification =
-        Notification.Builder(this, "status")
-            .setSmallIcon(R.drawable.ic_hop)
-            .setContentTitle("BlueHop")
-            .setContentText(status)
+        Notification.Builder(this, "state")
+            .setSmallIcon(shown.icon)
+            .setContentTitle(status)
+            .setContentText(pathsSummary())
             .setOngoing(true)
             .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
             .addAction(Notification.Action.Builder(null, "Move here", requestIntent()).build())
             .build()
+
+    /** "Bluetooth ✓ · Wi-Fi ✓ · Internet ✗ to Galaxy Book6" for the status notification. */
+    private fun pathsSummary(): String {
+        val ps = peers()
+        if (ps.isEmpty()) return if (knownPeers().length() > 0) "None of your other devices is reachable right now" else "Type your PC's pair code in BlueHop"
+        fun mark(v: Via) = if (ps.any { it.fresh(v) }) "✓" else "✗"
+        return "Bluetooth ${mark(Via.BLUETOOTH)} · Wi-Fi ${mark(Via.WIFI)} · Internet ${mark(Via.INTERNET)} · ${ps.size} device${if (ps.size == 1) "" else "s"}"
+    }
+
+    /** The short result after a switch: pops up, then goes away by itself. ok: true worked, false didn't, null info. */
+    private fun notice(title: String, text: String, ok: Boolean?, tap: PendingIntent? = null) {
+        val n = Notification.Builder(this, "switch")
+            .setSmallIcon(when (ok) { true -> R.drawable.ic_state_here; false -> R.drawable.ic_state_alone; null -> R.drawable.ic_hop })
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setTimeoutAfter(4_000)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .apply { if (tap != null) setContentIntent(tap) }
+            .build()
+        getSystemService(NotificationManager::class.java).notify(2, n)
+    }
 
     private fun alert(title: String, text: String, tap: PendingIntent?, quiet: Boolean = false) {
         val n = Notification.Builder(this, if (quiet) "info" else "alerts")

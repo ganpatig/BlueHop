@@ -84,6 +84,17 @@
                                 <StackPanel Grid.Column="1">
                                     <TextBlock Text="{Binding Name}" FontSize="14" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
                                     <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" />
+                                    <ItemsControl ItemsSource="{Binding Paths}" Visibility="{Binding PathsVisibility}" Margin="0,3,0,0" Focusable="False">
+                                        <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Orientation="Horizontal" Margin="0,0,10,0" ToolTip="{Binding Tip}">
+                                                    <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="{Binding Glyph}" FontSize="10" Foreground="{Binding Brush}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                                    <TextBlock Text="{Binding Text}" FontSize="11" Foreground="{Binding Brush}" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
                                 </StackPanel>
                                 <Border Grid.Column="2" Style="{StaticResource Pill}" Visibility="{Binding PillVisibility}" Margin="8,0,0,0">
                                     <StackPanel Orientation="Horizontal">

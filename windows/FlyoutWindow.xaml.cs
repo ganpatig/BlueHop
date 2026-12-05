@@ -5,7 +5,36 @@ using System.Windows.Media;
 
 namespace BlueHop;
 
-public sealed record DeviceRow(string Glyph, string Name, string Detail, Visibility PillVisibility);
+public sealed record PathChip(string Glyph, string Text, System.Windows.Media.Brush Brush, string Tip);
+
+public sealed record DeviceRow(string Glyph, string Name, string Detail, Visibility PillVisibility, IReadOnlyList<PathChip>? Paths = null)
+{
+    public Visibility PathsVisibility => Paths is { Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+
+    static readonly System.Windows.Media.Brush Ok = Frozen(0x6C, 0xCB, 0x5F), Off = Frozen(0x8A, 0x8A, 0x8A);
+    static System.Windows.Media.Brush Frozen(byte r, byte g, byte b)
+    {
+        var br = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(r, g, b)); br.Freeze(); return br;
+    }
+
+    public const string PhoneGlyph = "\uE8EA", PcGlyph = "\uE7F8";
+
+    /// <summary>A check or a cross for each way this PC can reach the device right now.</summary>
+    public static IReadOnlyList<PathChip> ChipsFor(Peer p, Settings s) => p.Paths.Select(x =>
+    {
+        bool enabled = x.name switch { "Bluetooth" => s.UseBluetooth, "Wi-Fi" => s.UseWifi, _ => s.UseInternet };
+        return new PathChip(x.ok ? "\uE73E" : "\uE711", x.name, x.ok ? Ok : Off,
+            !enabled ? $"{x.name} is switched off in Settings" : x.ok ? $"Reaching it over {x.name}" : $"Not reaching it over {x.name} right now");
+    }).ToList();
+
+    public static DeviceRow For(Peer p, Headset? h)
+    {
+        var detail = !p.Online ? "Can't reach it right now" : p.Call ? "On a call" : p.Playing ? "Playing" : "Ready";
+        if (p.Online && h != null && p.Headsets.Count > 0 && !p.Headsets.ContainsKey(h.Mac)) detail = $"{h.Name} not paired with it";
+        return new(p.Plat == "android" ? PhoneGlyph : PcGlyph, p.Name, detail,
+            h != null && p.Has(h.Mac) ? Visibility.Visible : Visibility.Collapsed, null);
+    }
+}
 
 /// <summary>The panel that opens from the taskbar icon, styled like Windows 11's quick settings flyouts.</summary>
 public partial class FlyoutWindow : Window
@@ -65,16 +94,10 @@ public partial class FlyoutWindow : Window
             {
                 new("", s.Name + " (this PC)", here ? "Playing here" : hub.PlayingHere ? "Playing" : "Ready", here ? Visibility.Visible : Visibility.Collapsed)
             };
-            foreach (var p in hub.Peers)
-            {
-                bool has = h != null && p.Has(h.Mac);
-                var detail = (p.Playing ? "Playing" : "Ready") + " · " + p.PathName;
-                if (h != null && !p.Headsets.ContainsKey(h.Mac)) detail = $"{h.Name} not paired with it";
-                rows.Add(new(p.Plat == "android" ? "" : "", p.Name, detail, has ? Visibility.Visible : Visibility.Collapsed));
-            }
+            foreach (var p in hub.AllPeers) rows.Add(DeviceRow.For(p, h) with { Paths = DeviceRow.ChipsFor(p, s) });
             DeviceList.ItemsSource = rows;
-            NoDevices.Text = hub.Peers.Count == 0 ? $"Install BlueHop on your phone or another PC and enter the pair code {s.Code}." : "";
-            NoDevices.Visibility = hub.Peers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            NoDevices.Text = hub.AllPeers.Count == 0 ? $"Install BlueHop on your phone or another PC and type this PC's code {s.Code} there, or join their code in Settings." : "";
+            NoDevices.Visibility = hub.AllPeers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             AutoToggle.IsChecked = s.Auto;
         }
         finally { updating = false; }

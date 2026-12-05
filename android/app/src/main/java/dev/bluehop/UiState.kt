@@ -3,7 +3,14 @@ package dev.bluehop
 import android.content.Context
 import android.os.PowerManager
 
-data class PeerUi(val name: String, val android: Boolean, val hasHeadphones: Boolean, val playing: Boolean, val knowsHeadphones: Boolean, val via: String = "Wi-Fi")
+data class PeerUi(
+    val name: String, val android: Boolean, val hasHeadphones: Boolean, val playing: Boolean, val knowsHeadphones: Boolean,
+    val via: String = "Wi-Fi",
+    val online: Boolean = true,
+    val call: Boolean = false,
+    /** Which ways reach this device right now, Bluetooth first. */
+    val paths: List<Pair<String, Boolean>> = listOf("Bluetooth" to true, "Wi-Fi" to true, "Internet" to true),
+)
 
 /** Everything the screens show, read from the running service (or made up for screenshots in demo mode). */
 data class UiState(
@@ -34,7 +41,7 @@ data class UiState(
             if (demo) return demo(prefs.getBoolean("auto", true))
             val svc = HopService.instance
             val sel = svc?.selected()
-            val peers = svc?.peers().orEmpty()
+            val peers = svc?.allPeers().orEmpty()
             return UiState(
                 running = svc != null,
                 code = prefs.getString("code", "")!!,
@@ -46,8 +53,11 @@ data class UiState(
                 busy = svc?.busy == true,
                 playingHere = svc?.playingHere == true,
                 peers = peers.map { p ->
-                    PeerUi(p.name, p.plat == "android", sel != null && p.has(sel.mac), p.playing, sel == null || p.headsets.containsKey(sel.mac),
-                        when (p.best) { Via.WIFI -> "Wi-Fi"; Via.BLUETOOTH -> "Bluetooth"; Via.INTERNET -> "Internet" })
+                    PeerUi(p.name, p.plat == "android", sel != null && p.has(sel.mac), p.playing,
+                        sel == null || p.headsets.isEmpty() || p.headsets.containsKey(sel.mac),
+                        when (p.best) { Via.WIFI -> "Wi-Fi"; Via.BLUETOOTH -> "Bluetooth"; Via.INTERNET -> "Internet" },
+                        online = p.online, call = p.call,
+                        paths = listOf("Bluetooth" to p.fresh(Via.BLUETOOTH), "Wi-Fi" to p.fresh(Via.WIFI), "Internet" to p.fresh(Via.INTERNET)))
                 },
                 auto = prefs.getBoolean("auto", true),
                 backgroundAllowed = bg,
@@ -66,8 +76,10 @@ data class UiState(
                 headsets = listOf(buds, Headset("74CA60245472", "Move 2 (SONOS 5472)", false)),
                 selected = buds, ownerName = "Galaxy Book6", busy = false, playingHere = false,
                 peers = listOf(
-                    PeerUi("Galaxy Book6", false, hasHeadphones = true, playing = true, knowsHeadphones = true, via = "Bluetooth"),
-                    PeerUi("Office desktop", false, hasHeadphones = false, playing = false, knowsHeadphones = true, via = "Internet"),
+                    PeerUi("Galaxy Book6", false, hasHeadphones = true, playing = true, knowsHeadphones = true, via = "Bluetooth",
+                        paths = listOf("Bluetooth" to true, "Wi-Fi" to true, "Internet" to true)),
+                    PeerUi("Office desktop", false, hasHeadphones = false, playing = false, knowsHeadphones = true, via = "Internet",
+                        paths = listOf("Bluetooth" to false, "Wi-Fi" to false, "Internet" to true)),
                 ),
                 auto = auto, backgroundAllowed = true,
             )

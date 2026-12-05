@@ -23,8 +23,15 @@ public sealed class Peer
     };
     public bool Online => Fresh(Via.Wifi) || Fresh(Via.Bluetooth) || Fresh(Via.Internet);
     public string PathName => Best switch { Via.Wifi => "Wi-Fi", Via.Bluetooth => "Bluetooth", _ => "Internet" };
-    /// <summary>The fastest path that currently reaches this device.</summary>
-    public Via Best => Fresh(Via.Wifi) ? Via.Wifi : Fresh(Via.Bluetooth) ? Via.Bluetooth : Via.Internet;
+    /// <summary>
+    /// The main path that currently reaches this device: Bluetooth first (like Apple devices: works without any
+    /// network and only between devices that are actually near each other), then Wi-Fi, then the internet relay.
+    /// Messages still go on every path at once; this only picks waits and labels.
+    /// </summary>
+    public Via Best => Fresh(Via.Bluetooth) ? Via.Bluetooth : Fresh(Via.Wifi) ? Via.Wifi : Via.Internet;
+    /// <summary>"Bluetooth ✓  Wi-Fi ✓  Internet ✗" style list of which ways reach this device right now.</summary>
+    public IEnumerable<(string name, bool ok)> Paths => [("Bluetooth", Fresh(Via.Bluetooth)), ("Wi-Fi", Fresh(Via.Wifi)), ("Internet", Fresh(Via.Internet))];
+    public bool Call;
 }
 
 /// <summary>
@@ -49,8 +56,8 @@ public sealed class Hub : IDisposable
     int ticks;
 
     public event Action? Changed;
-    /// <summary>title, text, action when the notification is clicked (may be null)</summary>
-    public event Action<string, string, Action?>? Notify;
+    /// <summary>title, text, ok (true = it worked, false = it didn't, null = info), action when clicked (may be null)</summary>
+    public event Action<string, string, bool?, Action?>? Notify;
     public string Status { get; private set; } = "Starting…";
     public bool Busy => working;
     /// <summary>Settings changed (name, headphones, auto): tell the others and redraw.</summary>
@@ -61,13 +68,14 @@ public sealed class Hub : IDisposable
         s = settings;
         net = new Net(s);
         net.Received += OnMessage;
+        net.LocalMacs = () => LocalHeadsets.Select(h => h.Mac).ToList();
         net.Relay.StateChanged += () => Changed?.Invoke();
         net.PathUp += () => SendHello(true);
         net.Ble.StateChanged += () => Changed?.Invoke();
         timer = new System.Threading.Timer(_ => Tick(), null, 0, 250);
     }
 
-    public void CodeChanged() { net.ApplySettings(); lock (gate) peers.Clear(); Changed?.Invoke(); }
+    public void CodeChanged() { net.ApplySettings(); lock (gate) peers.Clear(); s.KnownPeers.Clear(); s.Save(); Changed?.Invoke(); }
     /// <summary>Bluetooth / internet switches changed.</summary>
     public void PathsChanged() { net.ApplySettings(); Changed?.Invoke(); }
     public string InternetState => net.Relay.State;
@@ -75,6 +83,20 @@ public sealed class Hub : IDisposable
 
     public IReadOnlyList<Headset> LocalHeadsets { get { lock (gate) return local.ToList(); } }
     public IReadOnlyList<Peer> Peers { get { lock (gate) return peers.Values.Where(p => p.Online && p.Name != "").ToList(); } }
+    /// <summary>Every device met with this pair code, reachable right now or not (for the device lists).</summary>
+    public IReadOnlyList<Peer> AllPeers
+    {
+        get
+        {
+            lock (gate)
+            {
+                var list = peers.Values.Where(p => p.Name != "").ToList();
+                foreach (var (id, k) in s.KnownPeers)
+                    if (!peers.ContainsKey(id)) list.Add(new Peer { Id = id, Name = k.Name, Plat = k.Plat });
+                return list.OrderByDescending(p => p.Online).ThenBy(p => p.Name).ToList();
+            }
+        }
+    }
     /// <summary>A call on this PC (an app has the microphone open).</summary>
     public bool InCall { get; private set; }
     public bool PlayingHere => DateTime.UtcNow - lastLoud < TimeSpan.FromSeconds(3);
@@ -172,20 +194,20 @@ public sealed class Hub : IDisposable
     public async Task Request(bool force, bool auto = false, bool call = false)
     {
         var h = Selected;
-        if (h == null) { Notify?.Invoke("No headphones", "Pair your headphones with this PC in Bluetooth settings first.", null); return; }
+        if (h == null) { Notify?.Invoke("No headphones", "Pair your headphones with this PC in Bluetooth settings first.", false, null); return; }
         lock (gate) { if (working) return; working = true; }
         try
         {
             if (h.Connected)
             {
                 // Multipoint headphones already connected here: just pause the other devices.
-                net.Broadcast(new JsonObject { ["type"] = "want", ["h"] = h.Mac, ["connected"] = true, ["force"] = force, ["id"] = Guid.NewGuid().ToString("N") });
+                net.Broadcast(new JsonObject { ["type"] = "want", ["h"] = h.Mac, ["connected"] = true, ["force"] = force, ["id"] = Beacon.NewRequestId() });
                 return;
             }
             var owners = Peers.Where(p => p.Has(h.Mac)).ToList();
             foreach (var o in owners)
             {
-                var id = Guid.NewGuid().ToString("N");
+                var id = Beacon.NewRequestId();
                 var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (gate) pending[id] = tcs;
                 var msg = new JsonObject { ["type"] = "want", ["h"] = h.Mac, ["force"] = force, ["auto"] = auto, ["call"] = call, ["id"] = id };
@@ -202,7 +224,7 @@ public sealed class Hub : IDisposable
                 {
                     busyFor = (h.Mac, DateTime.UtcNow);
                     Notify?.Invoke(auto || call ? $"{o.Name} is on a call" : $"{h.Name} are playing on {o.Name}",
-                        auto || call ? $"{h.Name} stay there until it ends. Click to take them now." : "Click to move them here anyway.", () => _ = Request(force: true));
+                        auto || call ? $"{h.Name} stay there until it ends. Click to take them now." : "Click to move them here anyway.", null, () => _ = Request(force: true));
                     return;
                 }
             }
@@ -210,10 +232,12 @@ public sealed class Hub : IDisposable
             // An automatic try for headphones nobody has (maybe still away or in the case) is one quiet attempt.
             bool quiet = !force && owners.Count == 0;
             // An automatic switch says nothing when it works (the tray icon shows it); a click gets a confirmation.
-            if (await ConnectLocal(h.Mac, attempts: quiet ? 1 : 3)) { if (!auto && !call) Notify?.Invoke($"{h.Name} connected", "Audio now plays here.", null); }
-            else if (!quiet) Notify?.Invoke($"Couldn't connect {h.Name}", owners.Count == 0
+            // Every switch says how it went, briefly. Only the quiet retries for headphones nobody has stay silent.
+            if (await ConnectLocal(h.Mac, attempts: quiet ? 1 : 3))
+                Notify?.Invoke($"{h.Name} switched to this PC", owners.Count > 0 ? $"From {owners[0].Name}" : "Connected", true, null);
+            else if (!quiet) Notify?.Invoke($"Couldn't switch {h.Name} to this PC", owners.Count == 0
                 ? "Make sure they're out of the case and not in use by a device without BlueHop."
-                : "They didn't connect. Try again in a moment.", () => _ = Request(force: true));
+                : "They didn't connect. Click to try again.", false, () => _ = Request(force: true));
         }
         catch (Exception e) { Log.Write("request: " + e); }
         finally { lock (gate) working = false; UpdateStatus(); }
@@ -284,11 +308,33 @@ public sealed class Hub : IDisposable
         if (m["dup"] != null) return; // same message by another path: only its path mattered
         switch (type)
         {
+            case "hello" when (bool?)m["partial"] == true:
+                // A Bluetooth beacon: just the state, no names or lists.
+                if (p.Name == "" && s.KnownPeers.TryGetValue(p.Id, out var kp)) { p.Name = kp.Name; p.Plat = kp.Plat; }
+                if (p.Name == "") p.Name = "Nearby device";
+                p.Playing = (bool?)m["playing"] ?? false;
+                p.Call = (bool?)m["call"] ?? false;
+                var hc = (string?)m["hc"];
+                lock (gate)
+                {
+                    var hs2 = p.Headsets.ToDictionary(kv => kv.Key, kv => (kv.Value.name, false));
+                    if (hc != null) hs2[hc] = (hs2.TryGetValue(hc, out var o) ? o.Item1 : LocalHeadsets.FirstOrDefault(x => x.Mac == hc)?.Name ?? "", true);
+                    p.Headsets = hs2;
+                }
+                UpdateStatus();
+                Changed?.Invoke();
+                break;
             case "hello":
-                bool isNew = p.Name == "";
+                bool isNew = p.Name == "" || p.Name == "Nearby device";
                 p.Name = (string?)m["name"] ?? "Device";
                 p.Plat = (string?)m["plat"] ?? "";
                 p.Playing = (bool?)m["playing"] ?? false;
+                p.Call = (bool?)m["call"] ?? false;
+                if (!s.KnownPeers.TryGetValue(p.Id, out var known) || known.Name != p.Name || known.Plat != p.Plat)
+                {
+                    s.KnownPeers[p.Id] = new KnownPeer { Name = p.Name, Plat = p.Plat };
+                    s.Save();
+                }
                 var hs = new Dictionary<string, (string, bool)>();
                 if (m["hs"] is JsonArray arr)
                     foreach (var n in arr.OfType<JsonObject>())
@@ -365,16 +411,26 @@ public sealed class Hub : IDisposable
             Log.Write($"{p.Name} wants {h.Name} but it's playing here");
             Answered("busy");
             net.Send(new JsonObject { ["type"] = "busy", ["h"] = mac, ["id"] = reqId }, p);
-            Notify?.Invoke($"{p.Name} wants {h.Name}", "Click to give them away.", () => _ = GiveTo(mac));
+            Notify?.Invoke($"{p.Name} wants {h.Name}", "Click to give them away.", null, () => _ = GiveTo(mac));
             return;
         }
         Log.Write($"releasing {h.Name} to {p.Name}{(call ? " (call)" : "")}");
         SetStatus($"Moving {h.Name} to {p.Name}…");
-        await DisconnectLocal(mac);
+        bool let = await DisconnectLocal(mac);
         Answered("released");
         net.Send(new JsonObject { ["type"] = "released", ["h"] = mac, ["id"] = reqId }, p);
         lostAt = DateTime.UtcNow;
-        Notify?.Invoke($"{h.Name} moved to {p.Name}", "Playback here was paused. Click to take them back.", () => _ = Request(force: true));
+        if (!let)
+        {
+            Notify?.Invoke($"Couldn't switch {h.Name} to {p.Name}", "This PC couldn't let go of them.", false, null);
+            return;
+        }
+        // Say how it went once the other device reports them (its beacon or hello says so within seconds).
+        for (int i = 0; i < 30 && !p.Has(mac); i++) await Task.Delay(500);
+        if (p.Has(mac))
+            Notify?.Invoke($"{h.Name} switched to {p.Name}", "Playback here was paused. Click to take them back.", true, () => _ = Request(force: true));
+        else
+            Notify?.Invoke($"Couldn't switch {h.Name} to {p.Name}", $"{p.Name} didn't connect them. Click to take them back.", false, () => _ = Request(force: true));
     }
 
     async Task GiveTo(string mac)

@@ -212,11 +212,13 @@ private fun DevicesCard(s: UiState) {
         s.peers.forEach { p ->
             HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             val detail = when {
+                !p.online -> "Can't reach it right now"
                 !p.knowsHeadphones -> "${s.selected?.name ?: "Headphones"} not paired with it"
-                p.playing -> "Playing · ${p.via}"
-                else -> "Ready · ${p.via}"
+                p.call -> "On a call"
+                p.playing -> "Playing"
+                else -> "Ready"
             }
-            DeviceRow(if (p.android) Icons.Rounded.Smartphone else Icons.Rounded.Laptop, p.name, detail, p.hasHeadphones)
+            DeviceRow(if (p.android) Icons.Rounded.Smartphone else Icons.Rounded.Laptop, p.name, detail, p.hasHeadphones, p.paths)
         }
         if (s.peers.isEmpty()) {
             HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -224,14 +226,14 @@ private fun DevicesCard(s: UiState) {
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                 leadingContent = { IconCircle(Icons.Rounded.WifiFind, MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant, 40.dp) },
                 headlineContent = { Text("Looking for your devices…") },
-                supportingContent = { Text("Use the same Wi-Fi and pair code ${s.code} on your PC") },
+                supportingContent = { Text("Install BlueHop on your PC and use the same pair code ${s.code}") },
             )
         }
     }
 }
 
 @Composable
-private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Boolean) {
+private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Boolean, paths: List<Pair<String, Boolean>> = emptyList()) {
     ListItem(
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         leadingContent = {
@@ -242,7 +244,21 @@ private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Bool
             )
         },
         headlineContent = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingContent = { Text(detail) },
+        supportingContent = {
+            Column {
+                Text(detail)
+                // A check or a cross for each way this phone reaches the device right now.
+                if (paths.isNotEmpty()) Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    paths.forEach { (name, ok) ->
+                        val c = if (ok) Color(0xFF2E9E4F) else MaterialTheme.colorScheme.outline
+                        Icon(if (ok) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(14.dp), tint = c)
+                        Spacer(Modifier.width(3.dp))
+                        Text(name, style = MaterialTheme.typography.labelSmall, color = c)
+                        Spacer(Modifier.width(10.dp))
+                    }
+                }
+            }
+        },
         trailingContent = if (has) { {
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
                 Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -62,7 +62,7 @@
                     <TextBlock Style="{StaticResource RowIcon}" Text="&#xE895;" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock Style="{StaticResource RowTitle}" Text="Switch automatically" />
-                        <TextBlock Style="{StaticResource Caption}" Text="Move the headphones to this PC when it starts playing sound. If another device is playing too, you're asked first." />
+                        <TextBlock Style="{StaticResource Caption}" Text="Like AirPods: the device that starts playing takes the headphones and the other one pauses. An ongoing call keeps them." />
                     </StackPanel>
                     <CheckBox x:Name="AutoToggle" Grid.Column="2" Style="{StaticResource Toggle}" Margin="16,0,0,0" Click="Auto_Click" />
                 </Grid>
@@ -77,18 +77,36 @@
                     </Grid.ColumnDefinitions>
                     <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8D7;" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                        <TextBlock Style="{StaticResource RowTitle}" Text="Pair code" />
-                        <TextBlock Style="{StaticResource Caption}" Text="Enter the same code on every device you want to share your headphones with" />
+                        <TextBlock Style="{StaticResource RowTitle}" Text="This PC's pair code" />
+                        <TextBlock Style="{StaticResource Caption}" Text="Type it on your phone and other PCs to put them in the same group" />
                     </StackPanel>
-                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="16,0,0,0">
-                        <TextBox x:Name="CodeBox" Width="130" FontFamily="Cascadia Mono, Consolas" FontSize="16" CharacterCasing="Upper"
-                                 VerticalContentAlignment="Center" LostFocus="Code_Commit" KeyDown="Code_Key" AutomationProperties.Name="Pair code" />
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="CodeText" FontFamily="Cascadia Mono, Consolas" FontSize="18" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" AutomationProperties.Name="Pair code" />
                         <Button Margin="8,0,0,0" ToolTip="Copy" Click="Copy_Click" AutomationProperties.Name="Copy pair code" Padding="10,7">
                             <TextBlock Style="{StaticResource Icon}" Text="&#xE8C8;" FontSize="14" />
                         </Button>
                         <Button Margin="4,0,0,0" ToolTip="New code" Click="NewCode_Click" AutomationProperties.Name="New pair code" Padding="10,7">
                             <TextBlock Style="{StaticResource Icon}" Text="&#xE72C;" FontSize="14" />
                         </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+            <Border Style="{StaticResource Card}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Style="{StaticResource RowIcon}" Text="&#xE71B;" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Join your other devices" />
+                        <TextBlock x:Name="JoinCaption" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                   Text="Already use BlueHop on another device? Type the pair code it shows (BlueHop Settings) and select Join." />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
+                        <TextBox x:Name="CodeBox" Width="130" FontFamily="Cascadia Mono, Consolas" FontSize="16" CharacterCasing="Upper"
+                                 VerticalContentAlignment="Center" KeyDown="Code_Key" AutomationProperties.Name="Pair code to join" />
+                        <Button Margin="8,0,0,0" Click="Join_Click" Style="{DynamicResource AccentButtonStyle}" Padding="16,6" Content="Join" />
                     </StackPanel>
                 </Grid>
             </Border>
@@ -113,7 +131,7 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Style="{StaticResource RowIcon}" Text="&#xE8EA;" />
                         <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock Style="{StaticResource RowTitle}" Text="Devices on this network" />
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Devices in this group" />
                             <TextBlock x:Name="DevicesCaption" Style="{StaticResource Caption}" />
                         </StackPanel>
                     </Grid>
@@ -128,6 +146,17 @@
                                     <StackPanel Grid.Column="1">
                                         <TextBlock Text="{Binding Name}" Style="{StaticResource Body}" />
                                         <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" />
+                                        <ItemsControl ItemsSource="{Binding Paths}" Visibility="{Binding PathsVisibility}" Margin="0,3,0,0" Focusable="False">
+                                            <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal" Margin="0,0,10,0" ToolTip="{Binding Tip}">
+                                                        <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="{Binding Glyph}" FontSize="10" Foreground="{Binding Brush}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                                        <TextBlock Text="{Binding Text}" FontSize="11" Foreground="{Binding Brush}" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
                                     </StackPanel>
                                     <Border Grid.Column="2" Style="{StaticResource Pill}" Visibility="{Binding PillVisibility}">
                                         <TextBlock Text="Has headphones" FontSize="11" Foreground="{DynamicResource TextOnAccentFillColorPrimaryBrush}" />

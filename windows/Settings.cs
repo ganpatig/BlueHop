@@ -17,6 +17,8 @@ public sealed class Settings
     /// <summary>Talk through the encrypted internet relay when devices are on different networks.</summary>
     public bool UseInternet { get; set; } = true;
     public string RelayServer { get; set; } = "https://ntfy.sh";
+    /// <summary>Devices met before (id -> name, platform), so their Bluetooth beacons are recognised right away.</summary>
+    public Dictionary<string, KnownPeer> KnownPeers { get; set; } = new();
 
     static string FilePath => Path.Combine(Log.Dir, "settings.json");
 
@@ -43,4 +45,10 @@ public sealed class Settings
         Directory.CreateDirectory(Log.Dir);
         File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
     }
+}
+
+public sealed class KnownPeer
+{
+    public string Name { get; set; } = "";
+    public string Plat { get; set; } = "";
 }
