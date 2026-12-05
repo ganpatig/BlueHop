@@ -63,6 +63,7 @@ Like Apple's Continuity, BlueHop is cheap while nothing is happening and fast ar
 | Event | What happens |
 |---|---|
 | Sound plays here for ~1.5 s and the headphones are on another device | That device pauses and lets go, this one connects. It doesn't matter whether the other device is playing: the newest sound wins, like AirPods. The device that lost them shows a quiet "moved to …" notice; tap it to take them back |
+| Sound plays here but no device has the headphones (switched off, in the case, away) | One invisible connect try (no icon change, no notification). If they don't answer, the next try waits 20 s, then 40 s, 80 s… up to 10 min; sound starting after a minute of silence gets one try straight away, and the wait resets once the headphones show up anywhere |
 | The other device's sound can't be paused (keeps playing after it lost the headphones) | It doesn't pull them back until its sound stops and starts again (no ping-pong) |
 | A call starts on the phone (ringing or in a call), or on the PC (an app opens the microphone: Teams, Zoom, WhatsApp…) | That device takes the headphones and the other one pauses |
 | A call is already going on one device when something starts on the other (a second call, a video) | The ongoing call keeps the headphones. The other device shows a quiet "is on a call" notice; tapping it takes them anyway |
@@ -97,13 +98,13 @@ The tray icon / status-bar icon shows the state on its own:
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.6.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.6.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.6.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.6.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
 
 **More PCs:** every device in a group shares one pair code. On the second laptop open Settings → *Join your other

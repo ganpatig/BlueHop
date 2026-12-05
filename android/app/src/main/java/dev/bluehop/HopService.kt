@@ -166,6 +166,13 @@ class HopService : Service() {
     private val handledWants = HashMap<String, String?>()
     @Volatile private var suppressUntil = 0L
     @Volatile private var lastFreeTry = 0L
+    // Tries for headphones nobody has (switched off, in the case, away) are invisible and back off: 20 s, 40 s, 80 s…
+    // up to 10 min after each failure. Sound that starts after a minute of silence gets one try straight away.
+    @Volatile private var quietTry = false
+    @Volatile private var freeFails = 0
+    @Volatile private var nextFreeTry = 0L
+    @Volatile private var soundStart = 0L
+    @Volatile private var lastLoudBefore = 0L
     @Volatile private var busyFor: Pair<String, Long> = "" to 0L
     @Volatile private var inCall = false
     @Volatile var status = "Starting…"; private set
@@ -331,14 +338,14 @@ class HopService : Service() {
         val st = when {
             handing -> "Handing headphones over…"
             h == null -> "Pair your headphones with this phone first"
-            working.get() -> "Switching ${h.name}…"
-            h.connected -> "${h.name}: on this phone"
-            owner != null -> "${h.name}: on ${owner.name}"
+            working.get() && !quietTry -> "Switching ${h.name}…"
+            h.connected -> "${h.name}: on this phone".also { freeFails = 0; nextFreeTry = 0L }
+            owner != null -> "${h.name}: on ${owner.name}".also { freeFails = 0; nextFreeTry = 0L }
             alone -> "${h.name}: not connected · can't reach your other devices"
             else -> "${h.name}: not connected"
         }
         val sh = when {
-            handing || (h != null && working.get()) -> Shown.SWITCHING
+            handing || (h != null && working.get() && !quietTry) -> Shown.SWITCHING
             h?.connected == true -> Shown.HERE
             owner != null -> Shown.AWAY
             alone -> Shown.ALONE
@@ -359,6 +366,7 @@ class HopService : Service() {
         if (music && SystemClock.elapsedRealtime() >= boostUntil) boost(10_000)
         loud[loudIdx++ % loud.size] = music
         val sustained = loud.count { it } >= 5
+        if (sustained && SystemClock.elapsedRealtime() - lastLoud > 5_000) { lastLoudBefore = lastLoud; soundStart = SystemClock.elapsedRealtime() }
         if (sustained) lastLoud = SystemClock.elapsedRealtime() else lastQuiet = SystemClock.elapsedRealtime()
         val act = active()
         val now = SystemClock.elapsedRealtime()
@@ -391,8 +399,10 @@ class HopService : Service() {
         if (h.connected) return
         val owner = ownerOf(h.mac)
         if (owner == null) {
-            // Nobody has them (away, in the case, or just back in range): a gentle connect try, never a Bluetooth restart.
-            if (now - lastFreeTry < FREE_RETRY_MS) return
+            // Nobody has them (off, away, or in the case): an invisible gentle connect try, never a Bluetooth restart,
+            // backing off while they don't answer.
+            val freshSound = soundStart - lastLoudBefore > 60_000 && now - soundStart < 10_000
+            if (now < nextFreeTry && !(freshSound && now - lastFreeTry > 60_000)) return
             lastFreeTry = now
         } else if (lostAt > lastQuiet) {
             // We gave them away and our sound never stopped: don't pull them straight back. Sound that starts
@@ -441,10 +451,20 @@ class HopService : Service() {
             // Restarting Bluetooth also drops a watch or car for a few seconds, so only do it when we know the headphones
             // are nearby and free (another device just let go of them) or the user asked for them by hand.
             val mayRestart = released || (force && !call && !auto)
-            setStatus("Connecting ${h.name}…")
+            quietTry = auto && owners.isEmpty() && !force && !call
+            if (!quietTry) setStatus("Connecting ${h.name}…")
             updateStatus()
             // Every switch says how it went, briefly. Only the quiet retries for headphones nobody has stay silent.
-            if (connectLocal(h.mac, mayRestart)) notice("${h.name} switched to this phone", owners.firstOrNull()?.let { "From ${it.name}" } ?: "Connected", true)
+            val ok = connectLocal(h.mac, mayRestart)
+            if (quietTry) {
+                if (ok) freeFails = 0 else {
+                    freeFails++
+                    val wait = minOf(600_000L, 20_000L shl minOf(freeFails - 1, 5))
+                    nextFreeTry = SystemClock.elapsedRealtime() + wait
+                    Log.i(TAG, "auto: ${h.name} didn't answer (off or away?), next quiet try in ${wait / 1000} s")
+                }
+            }
+            if (ok) notice("${h.name} switched to this phone", owners.firstOrNull()?.let { "From ${it.name}" } ?: "Connected", true)
             else if (owners.isNotEmpty() && !mayRestart) notice("Couldn't switch ${h.name} to this phone", "They didn't connect. Tap to try again.", false, requestIntent())
             else if (mayRestart) alert("Tap to connect ${h.name}", "Your phone wouldn't connect them by itself. Tap to open Bluetooth settings.",
                 PendingIntent.getActivity(this, 3, Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE))
@@ -452,6 +472,7 @@ class HopService : Service() {
             Log.w(TAG, "request", e)
         } finally {
             working.set(false)
+            quietTry = false
             refresh()
         }
     }

@@ -76,7 +76,12 @@ public sealed class Hub : IDisposable
     /// <summary>title, text, ok (true = it worked, false = it didn't, null = info), action when clicked (may be null)</summary>
     public event Action<string, string, bool?, Action?>? Notify;
     public string Status { get; private set; } = "Starting…";
-    public bool Busy => working;
+    public bool Busy => working && !quietTry;
+    // Tries for headphones nobody has (switched off, in the case, away) are invisible and back off: 20 s, 40 s, 80 s…
+    // up to 10 min after each failure. Sound that starts after a minute of silence gets one try straight away.
+    volatile bool quietTry;
+    int freeFails;
+    DateTime nextFreeTry = DateTime.MinValue, soundStart = DateTime.MinValue, lastLoudBefore = DateTime.MinValue;
     /// <summary>Settings changed (name, headphones, auto): tell the others and redraw.</summary>
     public void Touch() { SendHello(true); UpdateStatus(); Changed?.Invoke(); }
 
@@ -151,6 +156,7 @@ public sealed class Hub : IDisposable
             // ~2 s window of output level: "playing" means sound most of that time, so notification blips don't count.
             loud[loudIdx++ % loud.Length] = BtAudio.DefaultOutputPeak() > 0.004f;
             bool sustained = loud.Count(x => x) >= 6;
+            if (sustained && DateTime.UtcNow - lastLoud > TimeSpan.FromSeconds(5)) { lastLoudBefore = lastLoud; soundStart = DateTime.UtcNow; }
             if (sustained) lastLoud = DateTime.UtcNow; else lastQuiet = DateTime.UtcNow;
 
             var act = Active;
@@ -195,8 +201,8 @@ public sealed class Hub : IDisposable
         var h = Selected;
         string st;
         if (h == null) st = "No Bluetooth headphones paired with this PC";
-        else if (h.Connected) st = $"{h.Name}: connected here";
-        else if (OwnerOf(h.Mac) is { } o) st = $"{h.Name}: on {o.Name}";
+        else if (h.Connected) { st = $"{h.Name}: connected here"; freeFails = 0; nextFreeTry = DateTime.MinValue; }
+        else if (OwnerOf(h.Mac) is { } o) { st = $"{h.Name}: on {o.Name}"; freeFails = 0; nextFreeTry = DateTime.MinValue; }
         else st = $"{h.Name}: not connected";
         if (st != Status) { Status = st; Changed?.Invoke(); }
     }
@@ -209,10 +215,11 @@ public sealed class Hub : IDisposable
         var owner = OwnerOf(h.Mac);
         if (owner == null)
         {
-            // Free headphones: try every 15 s so they come back soon after you're in range again.
-            // On Windows a try is only a connect request; nothing else on the PC is disturbed.
-            if (DateTime.UtcNow - lastFreeTry < TimeSpan.FromSeconds(15)) return;
-            lastFreeTry = DateTime.UtcNow;
+            // Free headphones: a quiet connect try, backing off while they don't answer (probably switched off).
+            var now = DateTime.UtcNow;
+            bool freshSound = soundStart - lastLoudBefore > TimeSpan.FromSeconds(60) && now - soundStart < TimeSpan.FromSeconds(10);
+            if (now < nextFreeTry && !(freshSound && now - lastFreeTry > TimeSpan.FromSeconds(60))) return;
+            lastFreeTry = now;
         }
         else if (lostAt > lastQuiet)
         {
@@ -220,7 +227,7 @@ public sealed class Hub : IDisposable
             // straight back. Sound that starts again after a pause is a new reason, and takes them.
             return;
         }
-        Log.Write($"auto: sound playing here, taking {h.Name}");
+        Log.Write(owner == null ? $"auto: sound playing here, quiet try for {h.Name} (nobody has them)" : $"auto: sound playing here, taking {h.Name}");
         // Like AirPods: the device that starts playing gets the headphones, even from one that's playing too.
         _ = Request(force: owner != null, auto: true);
     }
@@ -263,19 +270,32 @@ public sealed class Hub : IDisposable
                     return;
                 }
             }
-            SetStatus($"Connecting {h.Name}…");
-            // An automatic try for headphones nobody has (maybe still away or in the case) is one quiet attempt.
+            // An automatic try for headphones nobody has (maybe off, away or in the case) is one invisible attempt.
             bool quiet = !force && owners.Count == 0;
+            quietTry = quiet && auto;
+            if (!quietTry) SetStatus($"Connecting {h.Name}…");
             // An automatic switch says nothing when it works (the tray icon shows it); a click gets a confirmation.
             // Every switch says how it went, briefly. Only the quiet retries for headphones nobody has stay silent.
-            if (await ConnectLocal(h.Mac, attempts: quiet ? 1 : 3))
+            bool ok = await ConnectLocal(h.Mac, attempts: quiet ? 1 : 3);
+            if (quietTry)
+            {
+                if (ok) freeFails = 0;
+                else
+                {
+                    freeFails++;
+                    var wait = TimeSpan.FromSeconds(Math.Min(600, 20 * Math.Pow(2, freeFails - 1)));
+                    nextFreeTry = DateTime.UtcNow + wait;
+                    Log.Write($"auto: {h.Name} didn't answer (off or away?), next quiet try in {wait.TotalSeconds:0} s");
+                }
+            }
+            if (ok)
                 Notify?.Invoke($"{h.Name} switched to this PC", owners.Count > 0 ? $"From {owners[0].Name}" : "Connected", true, null);
             else if (!quiet) Notify?.Invoke($"Couldn't switch {h.Name} to this PC", owners.Count == 0
                 ? "Make sure they're out of the case and not in use by a device without BlueHop."
                 : "They didn't connect. Click to try again.", false, () => _ = Request(force: true));
         }
         catch (Exception e) { Log.Write("request: " + e); }
-        finally { lock (gate) working = false; UpdateStatus(); }
+        finally { lock (gate) { working = false; quietTry = false; } UpdateStatus(); }
     }
 
     /// <summary>Let go of the selected headphones (so another device can take them).</summary>
