@@ -89,7 +89,7 @@ public sealed class Ble : IDisposable
             var adapter = await BluetoothAdapter.GetDefaultAsync();
             if (adapter == null || !adapter.IsLowEnergySupported) { SetState("Not supported"); return; }
 
-            watcher = new BluetoothLEAdvertisementWatcher { ScanningMode = BluetoothLEScanningMode.Active };
+            watcher = new BluetoothLEAdvertisementWatcher { ScanningMode = BluetoothLEScanningMode.Passive }; // our data is in the advert itself: no scan requests needed
             watcher.Received += OnAdvertisement;
             watcher.Stopped += OnWatcherStopped;
             watcher.Start();

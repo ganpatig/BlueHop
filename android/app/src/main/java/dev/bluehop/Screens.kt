@@ -346,7 +346,7 @@ fun SettingsScreen(s: UiState, a: Actions, version: String) {
                 Switch(checked = s.useBluetooth, onCheckedChange = { if (canSet(s.useBluetooth, it)) a.setBluetooth(it) })
             }
             Setting(Icons.Rounded.Public, "Internet relay", "Reach your devices on any network or mobile data, end-to-end encrypted. " +
-                when (s.internetState) { "Online" -> "Connected."; "Off" -> ""; "Connecting" -> "Connecting…"; else -> "No internet right now." },
+                when (s.internetState) { "Online" -> "Connected."; "Off" -> ""; "Connecting" -> "Connecting…"; "Limit" -> "The free relay's daily message limit is used up for now. Bluetooth and Wi-Fi keep working."; else -> "No internet right now." },
                 onClick = { if (canSet(s.useInternet, !s.useInternet)) a.setInternet(!s.useInternet) }) {
                 Switch(checked = s.useInternet, onCheckedChange = { if (canSet(s.useInternet, it)) a.setInternet(it) })
             }

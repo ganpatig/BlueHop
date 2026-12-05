@@ -75,7 +75,21 @@ class BleLink(
     @Volatile private var advertised: ByteArray? = null
     @Volatile private var beaconSet: AdvertisingSet? = null
     private val beaconTimer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
-    init { beaconTimer.scheduleWithFixedDelay({ runCatching { beaconTick() } }, 500, 500, TimeUnit.MILLISECONDS) }
+    @Volatile private var beaconInterval = -1
+
+    // ---- power (like Apple's Continuity: slow and cheap while nothing happens, fast around a switch) ----
+    /** Screen on, playing, on a call, or a switch going on: scan and advertise fast. Otherwise slow. */
+    @Volatile private var active = true
+    @Volatile private var scanMode = -1
+    @Volatile private var lastScanStart = 0L
+    @Volatile private var scanRetry: java.util.concurrent.ScheduledFuture<*>? = null
+
+    fun setActive(on: Boolean) {
+        if (on == active) return
+        active = on
+        io.execute { applyScan() }
+        beaconTimer.execute { runCatching { beaconTick() } }
+    }
 
     private class Link(val gatt: BluetoothGatt) {
         @Volatile var ch: BluetoothGattCharacteristic? = null
@@ -116,7 +130,7 @@ class BleLink(
             }
             val adv = adapter.bluetoothLeAdvertiser
             adv?.startAdvertising(
-                AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM).setConnectable(true).build(),
                 AdvertiseData.Builder().setIncludeDeviceName(false).addServiceData(ParcelUuid(SERVICE), tag + selfHash).build(),
                 advertiseCallback,
@@ -128,21 +142,47 @@ class BleLink(
                 AdvertiseData.Builder().setIncludeDeviceName(false).addManufacturerData(Beacon.COMPANY, ByteArray(Beacon.SIZE)).build(),
                 null, null, null, beaconCallback,
             )
-            adapter.bluetoothLeScanner?.startScan(
-                listOf(
-                    ScanFilter.Builder().setServiceData(ParcelUuid(SERVICE), tag, byteArrayOf(-1, -1, -1, -1)).build(),
-                    ScanFilter.Builder().setManufacturerData(Beacon.COMPANY, tag + ByteArray(Beacon.SIZE - 4),
-                        byteArrayOf(-1, -1, -1, -1) + ByteArray(Beacon.SIZE - 4)).build(),
-                ),
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(),
-                scanCallback,
-            )
+            scanMode = -1
+            applyScan()
             setState(if (adv == null) "Send only" else "On")
         } catch (e: SecurityException) {
             setState("Needs permission")
         } catch (e: Exception) {
             Log.w(TAG, "ble start", e); setState("Unavailable")
         }
+    }
+
+    /**
+     * Scanning with filters runs in the Bluetooth chip; the phone only wakes up for our own devices. Idle: low-power
+     * mode (a short listen every few seconds; handoff beacons stay on air 5 s, so they're still heard). Android
+     * refuses more than 5 scan starts in 30 s, so mode changes are spaced at least 7 s apart.
+     */
+    private fun applyScan() {
+        if (!enabled) return
+        val want = if (active) ScanSettings.SCAN_MODE_BALANCED else ScanSettings.SCAN_MODE_LOW_POWER
+        if (want == scanMode) return
+        val scanner = manager.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return
+        val now = SystemClock.elapsedRealtime()
+        val wait = lastScanStart + 7_000 - now
+        if (wait > 0) {
+            if (scanRetry?.isDone != false) scanRetry = beaconTimer.schedule({ io.execute { applyScan() } }, wait, TimeUnit.MILLISECONDS)
+            return
+        }
+        try {
+            if (scanMode != -1) runCatching { scanner.stopScan(scanCallback) }
+            scanner.startScan(
+                listOf(
+                    ScanFilter.Builder().setServiceData(ParcelUuid(SERVICE), tag, byteArrayOf(-1, -1, -1, -1)).build(),
+                    ScanFilter.Builder().setManufacturerData(Beacon.COMPANY, tag + ByteArray(Beacon.SIZE - 4),
+                        byteArrayOf(-1, -1, -1, -1) + ByteArray(Beacon.SIZE - 4)).build(),
+                ),
+                ScanSettings.Builder().setScanMode(want).build(),
+                scanCallback,
+            )
+            scanMode = want
+            lastScanStart = now
+            Log.i(TAG, "ble scan: ${if (active) "normal" else "low power"}")
+        } catch (e: SecurityException) { setState("Needs permission") }
     }
 
     fun stop() = io.execute { stopNow(); setState("Off") }
@@ -153,6 +193,7 @@ class BleLink(
         runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(beaconCallback) }
         beaconSet = null; advertised = null
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanMode = -1; beaconInterval = -1
         runCatching { server?.close() }
         server = null
         links.values.forEach { runCatching { it.gatt.close() } }
@@ -165,7 +206,7 @@ class BleLink(
 
     private val beaconCallback = object : AdvertisingSetCallback() {
         override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
-            if (status == ADVERTISE_SUCCESS) { beaconSet = set; advertised = null; beaconTick() }
+            if (status == ADVERTISE_SUCCESS) { beaconSet = set; advertised = null; beaconInterval = AdvertisingSetParameters.INTERVAL_LOW; beaconTick() }
             else Log.i(TAG, "ble beacon failed $status")
         }
         override fun onAdvertisingSetStopped(set: AdvertisingSet?) { if (set == beaconSet) beaconSet = null }
@@ -182,6 +223,7 @@ class BleLink(
             beaconSeq = (beaconSeq + 1) and 0xFFFF
             statePayload = Beacon.encode(key, tag, selfId, beaconSeq, hello)
         }
+        beaconTimer.execute { runCatching { beaconTick() } }
     }
 
     /** A handoff message: on air for 5 s (phones scan in ~1 s windows every ~4 s), then the next, then our state. */
@@ -191,9 +233,11 @@ class BleLink(
         beaconTimer.execute { runCatching { beaconTick() } }
     }
 
+    /** Runs when something changes (no fixed timer): puts the right beacon on air at the right rate. */
     private fun beaconTick() {
         val set = beaconSet ?: return
         val want: ByteArray
+        val message: Boolean
         synchronized(beaconQueue) {
             val now = SystemClock.elapsedRealtime()
             val sh = showing
@@ -205,6 +249,26 @@ class BleLink(
                 }
                 if (p != null) { showing = p to now; p } else { showing = null; statePayload ?: return }
             }
+            message = showing != null
+            // Come back when this message's 5 s on air are over.
+            showing?.let { beaconTimer.schedule({ runCatching { beaconTick() } }, it.second + 5_050 - now, TimeUnit.MILLISECONDS) }
+        }
+        // Handoff messages: every 100 ms. Our state: 250 ms while active, 1 s while idle (Apple-like idle rate).
+        val interval = when {
+            message -> AdvertisingSetParameters.INTERVAL_LOW
+            active -> AdvertisingSetParameters.INTERVAL_MEDIUM
+            else -> AdvertisingSetParameters.INTERVAL_HIGH
+        }
+        if (interval != beaconInterval) {
+            beaconInterval = interval
+            runCatching {
+                set.enableAdvertising(false, 0, 0)
+                set.setAdvertisingParameters(AdvertisingSetParameters.Builder().setLegacyMode(true).setConnectable(false).setScannable(false)
+                    .setInterval(interval).setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM).build())
+                set.enableAdvertising(true, 0, 0)
+            }.onFailure { Log.i(TAG, "ble beacon rate: $it") }
+        }
+        synchronized(beaconQueue) {
             if (advertised?.contentEquals(want) == true) return
             advertised = want
         }

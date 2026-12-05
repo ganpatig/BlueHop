@@ -48,18 +48,27 @@ class Peer(val id: String) {
     @Volatile var lastWifi = -1_000_000L
     @Volatile var lastBluetooth = -1_000_000L
     @Volatile var lastInternet = -1_000_000L
+    /** How long a path counts as working after a hello: from the device's own hello interval ("li"/"ri"). */
+    @Volatile var wifiWindow = 8_000L
+    @Volatile var internetWindow = 75_000L
     fun has(mac: String) = headsets[mac]?.second == true
 
     /** Hellos come every 2 s on Wi-Fi, 5 s on Bluetooth and 30 s through the internet relay. */
     fun fresh(v: Via): Boolean {
         val now = SystemClock.elapsedRealtime()
         return when (v) {
-            Via.WIFI -> now - lastWifi < 8_000
+            Via.WIFI -> now - lastWifi < wifiWindow
             Via.BLUETOOTH -> now - lastBluetooth < 16_000
-            Via.INTERNET -> now - lastInternet < 75_000
+            // Heard through the relay lately, or (nearby, so no relay messages needed) both of us are connected to it.
+            Via.INTERNET -> now - lastInternet < internetWindow || (relayOnline && netUp && (fresh(Via.BLUETOOTH) || fresh(Via.WIFI)))
         }
     }
     val online get() = fresh(Via.WIFI) || fresh(Via.BLUETOOTH) || fresh(Via.INTERNET)
+    /** The device says it's connected to the relay (its last hello or beacon). */
+    @Volatile var netUp = false
+    /** Neither Bluetooth nor Wi-Fi reaches it: messages have to go through the relay. */
+    val needsRelay get() = !fresh(Via.BLUETOOTH) && !fresh(Via.WIFI)
+    companion object { @Volatile var relayOnline = false }
     /**
      * The main path that reaches this device right now: Bluetooth first (like Apple devices: no network needed, and
      * only devices actually near each other), then Wi-Fi, then the internet relay. Messages still go on every path.
@@ -90,6 +99,36 @@ class HopService : Service() {
     lateinit var relay: Relay; private set
     lateinit var ble: BleLink; private set
     @Volatile private var lastRelayHello = 0L
+    // ---- power: like Apple's Continuity, cheap while nothing happens and fast around a switch ----
+    @Volatile private var screenOn = true
+    @Volatile private var boostUntil = 0L
+    @Volatile private var wasActive = true
+    @Volatile private var lastRefresh = 0L
+    @Volatile private var lastLanHello = 0L
+    /** Screen on, sound playing, a call, or a switch in the last few seconds: check things often. */
+    private fun active(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        return screenOn || inCall || working.get() || now - lastLoud < 15_000 || now < boostUntil
+    }
+    /** Something is about to happen (sound started, a handoff message came): be fast for a while. */
+    private fun boost(ms: Long = 15_000) {
+        boostUntil = maxOf(boostUntil, SystemClock.elapsedRealtime() + ms)
+        kick()
+    }
+    private fun kick() { runCatching { ticker.execute { runCatching { tick() } } } }
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) { screenOn = i.action == Intent.ACTION_SCREEN_ON; kick() }
+    }
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        // An app started or stopped a player: look now (fast) instead of polling all the time.
+        override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) = boost(10_000)
+    }
+    private var modeListener: Any? = null
+    /** Seconds between hellos on Wi-Fi / through the relay (the relay one only while some device needs it). */
+    private fun helloIntervals(): Pair<Int, Int> = if (active()) 2 to 300 else 15 to 600
+    private val sentIds = ConcurrentHashMap<String, Int>()
+    /** Some device can only be reached through the relay (or none is reachable yet). */
+    private fun relayNeeded(): Boolean = allPeers().let { it.isEmpty() || it.any { p -> p.needsRelay } }
     @Volatile private var relayOnline = false
     private val lastReply = ConcurrentHashMap<String, Long>()
     private var netChange: java.util.concurrent.ScheduledFuture<*>? = null
@@ -163,6 +202,7 @@ class HopService : Service() {
             val on = relay.state == "Online"
             if (on != relayOnline) {
                 relayOnline = on
+                Peer.relayOnline = on
                 // Our relay connection dropped: no device is reachable through the internet until it's back.
                 if (!on) peers.values.forEach { it.lastInternet = -1_000_000L }
                 lastRelayHello = 0L
@@ -178,7 +218,20 @@ class HopService : Service() {
                 android.net.NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), netCallback2)
         }
         instance = this // only now: the screens read relay/ble state through it
-        ticker.scheduleWithFixedDelay({ runCatching { tick() }.onFailure { Log.w(TAG, "tick", it) } }, 0, 300, TimeUnit.MILLISECONDS)
+        screenOn = getSystemService(android.os.PowerManager::class.java).isInteractive
+        registerReceiver(screenReceiver, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) })
+        runCatching { audio.registerAudioPlaybackCallback(playbackCallback, null) }
+        if (Build.VERSION.SDK_INT >= 31) runCatching {
+            val l = AudioManager.OnModeChangedListener { kick() } // a call ringing or starting
+            audio.addOnModeChangedListener(mainExecutor, l); modeListener = l
+        }
+        loop()
+    }
+
+    /** 0.3 s while active, 2 s while idle (and the phone sleeps in between: no wake lock). */
+    private fun loop() {
+        runCatching { tick() }.onFailure { Log.w(TAG, "tick", it) }
+        runCatching { ticker.schedule(::loop, if (active()) 300 else 2_000, TimeUnit.MILLISECONDS) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -200,6 +253,9 @@ class HopService : Service() {
 
     override fun onDestroy() {
         runCatching { getSystemService(ConnectivityManager::class.java).run { unregisterNetworkCallback(netCallback); unregisterNetworkCallback(netCallback2) } }
+        runCatching { unregisterReceiver(screenReceiver) }
+        runCatching { audio.unregisterAudioPlaybackCallback(playbackCallback) }
+        if (Build.VERSION.SDK_INT >= 31) (modeListener as? AudioManager.OnModeChangedListener)?.let { l -> runCatching { audio.removeOnModeChangedListener(l) } }
         instance = null
         ticker.shutdownNow(); flows.shutdownNow()
         runCatching { unregisterReceiver(btReceiver) }
@@ -299,12 +355,24 @@ class HopService : Service() {
 
     private fun tick() {
         ticks++
-        loud[loudIdx++ % loud.size] = audio.isMusicActive
+        val music = audio.isMusicActive
+        if (music && SystemClock.elapsedRealtime() >= boostUntil) boost(10_000)
+        loud[loudIdx++ % loud.size] = music
         val sustained = loud.count { it } >= 5
         if (sustained) lastLoud = SystemClock.elapsedRealtime() else lastQuiet = SystemClock.elapsedRealtime()
-        if (ticks % 3 == 1) refresh()
+        val act = active()
+        val now = SystemClock.elapsedRealtime()
+        if (act != wasActive) {
+            wasActive = act
+            Log.i(TAG, if (act) "power: active" else "power: idle (screen off, nothing playing)")
+            ble.setActive(act)
+            // Hearing the other devices' Wi-Fi broadcasts needs Wi-Fi awake; while idle, Bluetooth carries the status.
+            runCatching { if (act) multicastLock?.acquire() else multicastLock?.release() }
+            sendHello(true) // tells the others our new hello interval, so they don't mark us gone
+        }
+        if (now - lastRefresh >= (if (act) 900 else 4_000)) { lastRefresh = now; refresh() }
         else if (ticks % 3 == 2) updateStatus()
-        if (ticks % 7 == 1) sendHello()
+        if (now - lastLanHello >= helloIntervals().first * 1000L) sendHello()
 
         val mode = audio.mode
         val callNow = mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
@@ -550,7 +618,11 @@ class HopService : Service() {
         val lan = to.lan
         if (lan != null && to.fresh(Via.WIFI)) { val b = p.toByteArray(); flows.execute { sendRaw(b, lan) } } else lanBroadcast(p)
         ble.send(to.id, p)
-        relay.publish(p)
+        // Through the relay when Bluetooth and Wi-Fi don't reach it, or when this is a retry (no answer yet).
+        val mid = m.optString("id")
+        val retry = mid.isNotEmpty() && sentIds.put(mid, 1) != null
+        if (sentIds.size > 200) sentIds.clear()
+        if (to.needsRelay || retry) relay.publish(p, essential = true)
     }
 
     /** To everyone, on every path. */
@@ -559,7 +631,7 @@ class HopService : Service() {
         ble.queueBeacon(JSONObject(m.toString()))
         lanBroadcast(p)
         ble.sendAll(p)
-        relay.publish(p)
+        if (relayNeeded()) relay.publish(p, essential = true)
     }
 
     /** Our hello; "lan"/"net" say which backup paths work here, so other devices can show a ✗ straight away. */
@@ -568,6 +640,7 @@ class HopService : Service() {
         local.forEach { hs.put(JSONObject().put("h", it.mac).put("n", it.name).put("c", it.connected)) }
         return JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere)
             .put("call", inCall).put("hs", hs).put("lan", lanUp).put("net", relay.state == "Online")
+            .put("li", helloIntervals().first).put("ri", helloIntervals().second)
     }
 
     /** A hello to one device on one path only (to answer a device that just appeared on that path). */
@@ -575,7 +648,7 @@ class HopService : Service() {
         val p = pack(helloMsg().put("to", to.id))
         when (via) {
             Via.WIFI -> to.lan?.let { lan -> val b = p.toByteArray(); sendRaw(b, lan) }
-            Via.INTERNET -> if (relay.hasSpare) relay.publish(p)
+            Via.INTERNET -> if (relay.hasSpare && to.needsRelay) relay.publish(p)
             else -> {}
         }
     }
@@ -588,10 +661,14 @@ class HopService : Service() {
         // full hello (names, headphone lists) every 30 s.
         ble.setBeaconState(JSONObject(hello.toString()))
         val p = pack(hello)
-        lanBroadcast(p)
         val now = SystemClock.elapsedRealtime()
-        if (changed || now - lastBleHello > 30_000) { lastBleHello = now; ble.sendAll(p) }
-        if (((changed && relay.hasSpare) || now - lastRelayHello > 30_000) && relay.publish(p)) lastRelayHello = now
+        lastLanHello = now
+        lanBroadcast(p)
+        // The beacon carries the state; the Bluetooth connection only the full details, now and then.
+        val (_, ri) = helloIntervals()
+        if (changed || now - lastBleHello > (if (active()) 60_000 else 300_000)) { lastBleHello = now; ble.sendAll(p) }
+        // The relay only when it's actually needed: like iCloud for AirPods, not a heartbeat for nearby devices.
+        if (relayNeeded() && ((changed && relay.hasSpare && now - lastRelayHello > 60_000) || now - lastRelayHello > ri * 1000L) && relay.publish(p)) lastRelayHello = now
     }
 
     private fun receiveLoop() {
@@ -647,10 +724,14 @@ class HopService : Service() {
     }
 
     private fun handle(m: JSONObject, p: Peer, via: Via) {
+        if (m.optString("type") != "hello") boost() // a handoff is going on: be quick
+        if (m.has("li")) p.wifiWindow = maxOf(8_000L, m.optLong("li") * 2_500 + 2_000)
+        if (m.has("ri")) p.internetWindow = maxOf(75_000L, m.optLong("ri") * 2_500)
         if (m.optString("type") == "hello") {
             // The device says it has lost its network or relay connection: that path is down now.
             if (m.has("lan") && !m.optBoolean("lan")) p.lastWifi = -1_000_000L
             if (m.has("net") && !m.optBoolean("net")) p.lastInternet = -1_000_000L
+            if (m.has("net")) p.netUp = m.optBoolean("net")
         }
         when (m.optString("type")) {
             "hello" -> if (m.optBoolean("partial")) {

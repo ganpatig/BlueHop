@@ -123,14 +123,20 @@ public sealed class Net : IDisposable
     /// state); the internet relay every 30 s, because the free relay allows only a few messages a minute.
     /// A change goes everywhere straight away.
     /// </summary>
-    public void Hello(JsonObject m, bool changed)
+    /// <summary>Some device can only be reached through the internet relay (or none is reachable yet).</summary>
+    public Func<bool> RelayNeeded = () => true;
+    readonly Dictionary<string, int> sentIds = new();
+
+    public void Hello(JsonObject m, bool changed, int relaySeconds = 30, bool active = true)
     {
         Ble.SetBeaconState((JsonObject)m.DeepClone());
         var p = Pack(m);
         LanBroadcast(p);
         var now = DateTime.UtcNow;
-        if (changed || now - lastBleHello > TimeSpan.FromSeconds(30)) { lastBleHello = now; Ble.SendAll(p); }
-        if (((changed && Relay.HasSpare) || now - lastRelayHello > TimeSpan.FromSeconds(30)) && Relay.Publish(p)) lastRelayHello = now;
+        if (changed || now - lastBleHello > TimeSpan.FromSeconds(active ? 60 : 300)) { lastBleHello = now; Ble.SendAll(p); }
+        // The relay only when it's actually needed: like iCloud for AirPods, not a heartbeat for nearby devices.
+        if (RelayNeeded() && ((changed && Relay.HasSpare && now - lastRelayHello > TimeSpan.FromSeconds(60)) || now - lastRelayHello > TimeSpan.FromSeconds(relaySeconds))
+            && Relay.Publish(p)) lastRelayHello = now;
     }
 
     /// <summary>Wi-Fi path on and this PC on a network with a router (not just virtual adapters).</summary>
@@ -157,7 +163,7 @@ public sealed class Net : IDisposable
             var bytes = Encoding.UTF8.GetBytes(p);
             try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
         }
-        else if (via == Via.Internet && Relay.HasSpare) Relay.Publish(p);
+        else if (via == Via.Internet && Relay.HasSpare && !to.Fresh(Via.Bluetooth) && !to.Fresh(Via.Wifi)) Relay.Publish(p);
     }
 
     /// <summary>To everyone, on every path.</summary>
@@ -167,7 +173,7 @@ public sealed class Net : IDisposable
         Ble.QueueBeacon((JsonObject)m.DeepClone());
         LanBroadcast(p);
         Ble.SendAll(p);
-        Relay.Publish(p);
+        if (RelayNeeded()) Relay.Publish(p, essential: true);
     }
 
     /// <summary>To one device, on every path that can reach it.</summary>
@@ -181,7 +187,10 @@ public sealed class Net : IDisposable
         else if (to.Lan is { } ep && to.Fresh(Via.Wifi)) try { udp.Send(bytes, bytes.Length, new IPEndPoint(ep.Address, Port)); } catch { }
         else LanBroadcast(p);
         Ble.Send(to.Id, p);
-        Relay.Publish(p);
+        // Through the relay when Bluetooth and Wi-Fi don't reach it, or when this is a retry (no answer yet).
+        bool retry = false;
+        if ((string?)m["id"] is { } mid) lock (sentIds) { retry = sentIds.TryGetValue(mid, out var n) && n > 0; sentIds[mid] = 1; if (sentIds.Count > 200) sentIds.Clear(); }
+        if (to.NeedsRelay || retry) Relay.Publish(p, essential: true);
     }
 
     void LanBroadcast(string packet)

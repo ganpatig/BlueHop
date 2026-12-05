@@ -36,12 +36,29 @@ watching our own messages come back (a silent dead connection is reconnected wit
   it is playing, on a call, and which headphones it has. A handoff ("I want them", "released", "busy") is put in the
   beacon for 5 s. Nothing has to connect, so there is nothing to fail; every nearby device in the group just hears it.
   The format is in `windows/Beacon.cs` (identical in `Beacon.kt`). Devices also keep a GATT link for the full status
-  (device names, headphone lists) every 30 s. Some older PC Bluetooth adapters can only send ("Send only" in Settings).
+  (device names, headphone lists) every 1–5 min. Some older PC Bluetooth adapters can only send ("Send only" in Settings).
 * Internet: the devices meet on an [ntfy](https://ntfy.sh) topic named from a hash of the pair code. Every message is
   AES-256-GCM encrypted with a key from the pair code, so the relay only sees ciphertext; messages are sent with
   `Cache: no` so the server doesn't keep them. The free ntfy.sh server allows a few messages a minute, so status
-  updates go through it every 30 s (handoffs go immediately). Use your own ntfy server by setting `RelayServer` in
+  it is used only for devices nothing else reaches (see Battery). Use your own ntfy server by setting `RelayServer` in
   `%LOCALAPPDATA%\BlueHop\settings.json`. Each of the three ways (Wi-Fi, Bluetooth, internet) can be switched off in Settings; at least one stays on.
+
+### Battery
+
+Like Apple's Continuity, BlueHop is cheap while nothing is happening and fast around a switch:
+
+* **Idle** (phone screen off and nothing playing; PC not playing): Bluetooth scanning runs in low-power mode inside
+  the Bluetooth chip (only our own devices wake the phone), the beacon goes out once a second instead of 10 times,
+  Wi-Fi isn't kept awake, hellos go every 15 s (phone) / 10 s (PC), and the app checks things every 2 s (phone) /
+  4 s (PC) instead of several times a second.
+* **Active** (screen on, sound starting or playing, a call, or a switch message just arrived): everything goes back
+  to full speed at once. Android tells BlueHop when an app starts playing or a call rings, so nothing has to poll.
+  Handoff beacons go out every 100 ms for 5 s, which a phone in low-power scanning still hears.
+* **Internet relay only when needed:** like iCloud for AirPods, the relay is used only for devices that Bluetooth and
+  Wi-Fi can't reach (hello every 5–10 min, handoffs immediately), not as a heartbeat. The free ntfy.sh server allows
+  250 messages a day per internet address; BlueHop keeps 50 of them for handoffs and stops when the server says the
+  limit is reached (Settings shows when it's back). Nearby devices show Internet ✓ when both are connected to the relay.
+* Each hello says how often the next one will come, so the other devices keep the ✓ marks right in both modes.
 
 | Event | What happens |
 |---|---|
@@ -80,13 +97,13 @@ The tray icon / status-bar icon shows the state on its own:
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.5.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.6.0.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.5.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.6.0.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
 
 **More PCs:** every device in a group shares one pair code. On the second laptop open Settings → *Join your other

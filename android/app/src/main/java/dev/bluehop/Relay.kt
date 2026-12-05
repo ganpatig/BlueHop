@@ -32,6 +32,10 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
     private val echoLock = Any()
     private var awaitingEcho: String? = null
     private val checker = Executors.newSingleThreadScheduledExecutor()
+    // The free ntfy.sh server also allows only 250 messages a day per internet address. Keep 50 for handoffs; the
+    // server's own "come back later" (429 + Retry-After) stops everything until then.
+    private val sentDay = ArrayDeque<Long>()
+    @Volatile var blockedUntil = 0L; private set
 
     private fun setState(s: String) { if (s != state) { state = s; Log.i(TAG, "internet relay: $s"); onState() } }
 
@@ -101,10 +105,17 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
 
     val hasSpare @Synchronized get() = tokens > 6
 
-    /** False if it wasn't sent (relay off, not connected yet, or over the allowance). */
-    fun publish(packet: String): Boolean {
+    /** False if it wasn't sent (relay off, not connected, over the allowance). Essential = a handoff (may use the reserve). */
+    fun publish(packet: String, essential: Boolean = false): Boolean {
         val s = server ?: return false
-        if (state != "Online" || !take()) return false
+        val now = SystemClock.elapsedRealtime()
+        if (state != "Online" || now < blockedUntil) return false
+        synchronized(sentDay) {
+            while (sentDay.isNotEmpty() && now - sentDay.first() > 86_400_000L) sentDay.removeFirst()
+            if (!essential && sentDay.size >= 200) return false
+        }
+        if (!take()) return false
+        synchronized(sentDay) { sentDay.addLast(now) }
         val url = "$s/$topic"
         val body = encrypt(encKey, packet)
         val check = synchronized(echoLock) { (awaitingEcho == null).also { if (it) awaitingEcho = body } }
@@ -118,7 +129,14 @@ class Relay(private val deliver: (String) -> Unit, private val onState: () -> Un
                 c.outputStream.use { it.write(body.toByteArray()) }
                 val ok = c.responseCode in 200..299
                 c.disconnect()
-                if (!ok) { Log.i(TAG, "relay publish: ${c.responseCode}"); forget() }
+                if (!ok) {
+                    if (c.responseCode == 429) {
+                        val wait = (c.getHeaderField("Retry-After")?.toLongOrNull() ?: 300L).coerceAtMost(86_400L)
+                        blockedUntil = SystemClock.elapsedRealtime() + wait * 1000
+                        Log.i(TAG, "relay: server limit reached, pausing ${wait / 60} min"); onState()
+                    } else Log.i(TAG, "relay publish: ${c.responseCode}")
+                    forget()
+                }
                 // The server took it: it reaches every listener (us included) within a second or two.
                 else if (check) checker.schedule({
                     val dead = synchronized(echoLock) { (awaitingEcho == body).also { if (it) awaitingEcho = null } }

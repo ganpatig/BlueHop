@@ -12,16 +12,25 @@ public sealed class Peer
     public Dictionary<string, (string name, bool connected)> Headsets = new();
     public bool Playing;
     public DateTime LastWifi = DateTime.MinValue, LastBluetooth = DateTime.MinValue, LastInternet = DateTime.MinValue;
+    /// <summary>How long a path counts as working after a hello: from the device's own hello interval ("li"/"ri").</summary>
+    public TimeSpan WifiWindow = TimeSpan.FromSeconds(8), InternetWindow = TimeSpan.FromSeconds(75);
     public bool Has(string mac) => Headsets.TryGetValue(mac, out var h) && h.connected;
 
     /// <summary>Hellos come every 2 s on Wi-Fi, 5 s on Bluetooth and 30 s through the internet relay.</summary>
     public bool Fresh(Via v) => v switch
     {
-        Via.Wifi => DateTime.UtcNow - LastWifi < TimeSpan.FromSeconds(8),
+        Via.Wifi => DateTime.UtcNow - LastWifi < WifiWindow,
         Via.Bluetooth => DateTime.UtcNow - LastBluetooth < TimeSpan.FromSeconds(16),
-        _ => DateTime.UtcNow - LastInternet < TimeSpan.FromSeconds(75),
+        // Heard through the relay lately, or (nearby, so no relay messages needed) both of us are connected to it.
+        _ => DateTime.UtcNow - LastInternet < InternetWindow || (RelayOnline && NetUp && (Fresh(Via.Bluetooth) || Fresh(Via.Wifi))),
     };
     public bool Online => Fresh(Via.Wifi) || Fresh(Via.Bluetooth) || Fresh(Via.Internet);
+    /// <summary>The device says it's connected to the relay (its last hello or beacon).</summary>
+    public bool NetUp;
+    /// <summary>Our own relay connection is up.</summary>
+    public static volatile bool RelayOnline;
+    /// <summary>Neither Bluetooth nor Wi-Fi reaches it: messages have to go through the relay.</summary>
+    public bool NeedsRelay => !Fresh(Via.Bluetooth) && !Fresh(Via.Wifi);
     public string PathName => Best switch { Via.Wifi => "Wi-Fi", Via.Bluetooth => "Bluetooth", _ => "Internet" };
     /// <summary>
     /// The main path that currently reaches this device: Bluetooth first (like Apple devices: works without any
@@ -54,6 +63,14 @@ public sealed class Hub : IDisposable
     readonly System.Threading.Timer timer;
     readonly Dictionary<string, string?> handledWants = new();
     int ticks;
+    // Power: check often only while something is going on (sound, a call, a switch); otherwise rarely.
+    DateTime boostUntil = DateTime.UtcNow.AddSeconds(30), lastList = DateTime.MinValue, lastHello = DateTime.MinValue;
+    bool wasActive = true;
+    bool Active => PlayingHere || InCall || working || DateTime.UtcNow - lastLoud < TimeSpan.FromSeconds(15) || DateTime.UtcNow < boostUntil;
+    void Boost(int seconds = 15) { var u = DateTime.UtcNow.AddSeconds(seconds); if (u > boostUntil) boostUntil = u; }
+    /// <summary>Seconds between our hellos on Wi-Fi and through the internet relay (sent along so others can judge).</summary>
+    /// <remarks>The relay interval only applies while some device is reachable through nothing else.</remarks>
+    (int lan, int relay) HelloIntervals => Active ? (2, 300) : (10, 600);
 
     public event Action? Changed;
     /// <summary>title, text, ok (true = it worked, false = it didn't, null = info), action when clicked (may be null)</summary>
@@ -69,6 +86,7 @@ public sealed class Hub : IDisposable
         net = new Net(s);
         net.Received += OnMessage;
         net.LocalMacs = () => LocalHeadsets.Select(h => h.Mac).ToList();
+        net.RelayNeeded = () => { var all = AllPeers; return all.Count == 0 || all.Any(p => p.NeedsRelay); };
         net.Relay.StateChanged += OnRelayState;
         net.PathUp += () => SendHello(true);
         net.NetworkChanged += () =>
@@ -85,7 +103,8 @@ public sealed class Hub : IDisposable
     public void CodeChanged() { net.ApplySettings(); lock (gate) peers.Clear(); s.KnownPeers.Clear(); s.Save(); Changed?.Invoke(); }
     /// <summary>Bluetooth / internet switches changed.</summary>
     public void PathsChanged() { net.ApplySettings(); Changed?.Invoke(); }
-    public string InternetState => net.Relay.State;
+    public string InternetState => net.Relay.BlockedUntil > DateTime.UtcNow ? "Limit" : net.Relay.State;
+    public DateTime RelayBlockedUntil => net.Relay.BlockedUntil;
     public string BluetoothState => net.Ble.State;
 
     public IReadOnlyList<Headset> LocalHeadsets { get { lock (gate) return local.ToList(); } }
@@ -134,8 +153,16 @@ public sealed class Hub : IDisposable
             bool sustained = loud.Count(x => x) >= 6;
             if (sustained) lastLoud = DateTime.UtcNow; else lastQuiet = DateTime.UtcNow;
 
-            if (ticks % 4 == 1)
+            var act = Active;
+            if (act != wasActive)
             {
+                wasActive = act;
+                Log.Write(act ? "power: active" : "power: idle");
+                SendHello(true); // tells the others our new hello interval
+            }
+            if (DateTime.UtcNow - lastList >= TimeSpan.FromSeconds(act ? 1 : 4))
+            {
+                lastList = DateTime.UtcNow;
                 // A call starting here takes the headphones, even from a device that's playing (but not from one on a call).
                 var mic = Calls.MicInUseBy();
                 bool callNow = mic != null;
@@ -153,7 +180,8 @@ public sealed class Hub : IDisposable
                     changed = !now.Select(h => (h.Mac, h.Connected)).SequenceEqual(local.Select(h => (h.Mac, h.Connected)));
                     local = now;
                 }
-                if (changed || ticks % 8 == 1) SendHello(changed);
+                if (changed) Boost();
+                if (changed || DateTime.UtcNow - lastHello >= TimeSpan.FromSeconds(HelloIntervals.lan)) SendHello(changed);
                 if (changed) Changed?.Invoke();
                 UpdateStatus();
             }
@@ -296,6 +324,7 @@ public sealed class Hub : IDisposable
         if (on != relayOnline)
         {
             relayOnline = on;
+            Peer.RelayOnline = on;
             // Our relay connection dropped: no device is reachable through the internet until it's back.
             if (!on) lock (gate) foreach (var p in peers.Values) p.LastInternet = DateTime.MinValue;
             SendHello(true); // tells nearby devices (beacon) right away
@@ -309,7 +338,8 @@ public sealed class Hub : IDisposable
     {
         var hs = new JsonArray();
         foreach (var h in LocalHeadsets) hs.Add(new JsonObject { ["h"] = h.Mac, ["n"] = h.Name, ["c"] = h.Connected });
-        net.Hello(HelloMsg(hs), changed);
+        lastHello = DateTime.UtcNow;
+        net.Hello(HelloMsg(hs), changed, HelloIntervals.relay, Active);
     }
 
     JsonObject HelloMsg(JsonArray hs) => new()
@@ -317,6 +347,7 @@ public sealed class Hub : IDisposable
         ["type"] = "hello", ["name"] = s.Name, ["plat"] = "windows", ["playing"] = PlayingHere, ["call"] = InCall, ["hs"] = hs,
         // Which backup paths work here, so other devices can show a ✗ straight away when one goes.
         ["lan"] = net.LanUp, ["net"] = net.Relay.State == "Online",
+        ["li"] = HelloIntervals.lan, ["ri"] = HelloIntervals.relay,
     };
 
     void OnMessage(JsonObject m, Via via, IPEndPoint? from)
@@ -347,12 +378,16 @@ public sealed class Hub : IDisposable
             }
         }
         if (m["dup"] != null) return; // same message by another path: only its path mattered
+        if (type != "hello") Boost(); // a handoff is going on: be quick
+        if ((long?)m["li"] is { } li) p.WifiWindow = TimeSpan.FromMilliseconds(Math.Max(8_000, li * 2_500 + 2_000));
+        if ((long?)m["ri"] is { } ri) p.InternetWindow = TimeSpan.FromMilliseconds(Math.Max(75_000, ri * 2_500));
         if (type == "hello")
             lock (gate)
             {
                 // The device says it has lost its network or relay connection: that path is down now.
                 if ((bool?)m["lan"] == false) p.LastWifi = DateTime.MinValue;
                 if ((bool?)m["net"] == false) p.LastInternet = DateTime.MinValue;
+                if (m["net"] is { } nu) p.NetUp = (bool)nu;
             }
         switch (type)
         {

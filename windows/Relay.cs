@@ -26,6 +26,11 @@ public sealed class Relay : IDisposable
     // The relay sends our own messages back to us: a message that doesn't come back means the connection is dead
     // (Wi-Fi gone, laptop woke from sleep...), long before ntfy's 45 s keepalive would tell.
     (string body, DateTime at)? awaitingEcho;
+    // The free ntfy.sh server also allows only 250 messages a day per internet address. Keep 50 of them for
+    // handoffs; the server's own "come back later" (429 + Retry-After) stops everything until then.
+    readonly Queue<DateTime> sentDay = new();
+    const int DailyBudget = 200;
+    public DateTime BlockedUntil { get; private set; } = DateTime.MinValue;
 
     public string State { get; private set; } = "Off";
     public event Action? StateChanged;
@@ -147,10 +152,20 @@ public sealed class Relay : IDisposable
     /// <summary>Room for a non-essential message (keeps some allowance for handoffs).</summary>
     public bool HasSpare { get { lock (gate) return tokens > 6; } }
 
-    /// <summary>False if it wasn't sent (relay off, not connected yet, or over the allowance).</summary>
-    public bool Publish(string packet)
+    /// <summary>
+    /// False if it wasn't sent (relay off, not connected yet, or over the allowance). Essential = a handoff
+    /// message, which may use the reserve; everything else stops at the daily budget.
+    /// </summary>
+    public bool Publish(string packet, bool essential = false)
     {
-        if (server == null || State != "Online" || !Take()) return false;
+        if (server == null || State != "Online" || DateTime.UtcNow < BlockedUntil) return false;
+        lock (gate)
+        {
+            while (sentDay.Count > 0 && DateTime.UtcNow - sentDay.Peek() > TimeSpan.FromDays(1)) sentDay.Dequeue();
+            if (!essential && sentDay.Count >= DailyBudget) return false;
+        }
+        if (!Take()) return false;
+        lock (gate) sentDay.Enqueue(DateTime.UtcNow);
         var url = $"{server}/{topic}";
         var body = Encrypt(encKey, packet);
         bool check;
@@ -164,7 +179,20 @@ public sealed class Relay : IDisposable
                 req.Headers.Add("Firebase", "no");
                 using var c = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 using var r = await http.SendAsync(req, c.Token);
-                if (!r.IsSuccessStatusCode) { Log.Write($"relay publish: {(int)r.StatusCode}"); lock (gate) if (awaitingEcho?.body == body) awaitingEcho = null; return; }
+                if (!r.IsSuccessStatusCode)
+                {
+                    if ((int)r.StatusCode == 429)
+                    {
+                        var wait = r.Headers.RetryAfter?.Delta ?? TimeSpan.FromMinutes(5);
+                        if (wait > TimeSpan.FromDays(1)) wait = TimeSpan.FromDays(1);
+                        BlockedUntil = DateTime.UtcNow + wait;
+                        Log.Write($"relay: server limit reached, pausing until {DateTime.Now + wait:HH:mm}");
+                        StateChanged?.Invoke();
+                    }
+                    else Log.Write($"relay publish: {(int)r.StatusCode}");
+                    lock (gate) if (awaitingEcho?.body == body) awaitingEcho = null;
+                    return;
+                }
             }
             catch (Exception e)
             {

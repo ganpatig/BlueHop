@@ -62,6 +62,7 @@ public partial class SettingsWindow : Window
                 "Online" => "Connected.",
                 "Off" => "",
                 "Connecting" => "Connecting…",
+                "Limit" => $"The free relay's daily message limit is used up; it's back at {hub.RelayBlockedUntil.ToLocalTime():HH:mm}. Bluetooth and Wi-Fi keep working.",
                 _ => "No internet right now.",
             };
         }

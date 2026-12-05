@@ -2,6 +2,7 @@ package dev.bluehop
 
 import android.content.Context
 import android.os.PowerManager
+import android.os.SystemClock
 
 data class PeerUi(
     val name: String, val android: Boolean, val hasHeadphones: Boolean, val playing: Boolean, val knowsHeadphones: Boolean,
@@ -65,7 +66,7 @@ data class UiState(
                 useBluetooth = prefs.getBoolean("useBluetooth", true),
                 useInternet = prefs.getBoolean("useInternet", true),
                 bluetoothState = svc?.ble?.state ?: "Off",
-                internetState = svc?.relay?.state ?: "Off",
+                internetState = svc?.relay?.let { if (SystemClock.elapsedRealtime() < it.blockedUntil) "Limit" else it.state } ?: "Off",
             )
         }
 
