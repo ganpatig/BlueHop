@@ -66,6 +66,10 @@ class Peer(val id: String) {
     val online get() = fresh(Via.WIFI) || fresh(Via.BLUETOOTH) || fresh(Via.INTERNET)
     /** The device says it's connected to the relay (its last hello or beacon). */
     @Volatile var netUp = false
+    /** Paths switched off in BlueHop on that device (from its hello). */
+    @Volatile var wifiOff = false
+    @Volatile var internetOff = false
+    @Volatile var bluetoothOff = false
     /** Neither Bluetooth nor Wi-Fi reaches it: messages have to go through the relay. */
     val needsRelay get() = !fresh(Via.BLUETOOTH) && !fresh(Via.WIFI)
     companion object { @Volatile var relayOnline = false }
@@ -247,7 +251,7 @@ class HopService : Service() {
             ACTION_RELEASE -> flows.execute { selected()?.let { if (it.connected) release(it.mac, null) } }
             ACTION_GIVE -> intent.getStringExtra("mac")?.let { mac -> flows.execute { give(mac) } }
             ACTION_CODE -> { key = Proto.keyFor(prefs.getString("code", "")!!); peers.clear(); applyPaths(); sendHello(true) }
-            ACTION_PATHS -> applyPaths()
+            ACTION_PATHS -> { applyPaths(); sendHello(true) }
         }
         return START_STICKY
     }
@@ -662,6 +666,8 @@ class HopService : Service() {
         return JSONObject().put("type", "hello").put("name", deviceName(this)).put("plat", "android").put("playing", playingHere)
             .put("call", inCall).put("hs", hs).put("lan", lanUp).put("net", relay.state == "Online")
             .put("li", helloIntervals().first).put("ri", helloIntervals().second)
+            // Which paths are switched off here on purpose (shown as "off" rather than as a failure on the other side).
+            .put("uw", useWifi).put("ui", prefs.getBoolean("useInternet", true)).put("ub", prefs.getBoolean("useBluetooth", true))
     }
 
     /** A hello to one device on one path only (to answer a device that just appeared on that path). */
@@ -753,6 +759,9 @@ class HopService : Service() {
             if (m.has("lan") && !m.optBoolean("lan")) p.lastWifi = -1_000_000L
             if (m.has("net") && !m.optBoolean("net")) p.lastInternet = -1_000_000L
             if (m.has("net")) p.netUp = m.optBoolean("net")
+            if (m.has("uw")) p.wifiOff = !m.optBoolean("uw")
+            if (m.has("ui")) p.internetOff = !m.optBoolean("ui")
+            if (m.has("ub")) p.bluetoothOff = !m.optBoolean("ub")
         }
         when (m.optString("type")) {
             "hello" -> if (m.optBoolean("partial")) {

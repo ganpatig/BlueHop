@@ -19,12 +19,19 @@ public sealed record DeviceRow(string Glyph, string Name, string Detail, Visibil
 
     public const string PhoneGlyph = "\uE8EA", PcGlyph = "\uE7F8";
 
-    /// <summary>A check or a cross for each way this PC can reach the device right now.</summary>
+    /// <summary>
+    /// A check or a cross for each way this PC can reach the device right now. A way that is switched off (here or
+    /// on that device) says "off" with a dash instead, so it doesn't look like something is broken.
+    /// </summary>
     public static IReadOnlyList<PathChip> ChipsFor(Peer p, Settings s) => p.Paths.Select(x =>
     {
-        bool enabled = x.name switch { "Bluetooth" => s.UseBluetooth, "Wi-Fi" => s.UseWifi, _ => s.UseInternet };
+        bool offHere = !(x.name switch { "Bluetooth" => s.UseBluetooth, "Wi-Fi" => s.UseWifi, _ => s.UseInternet });
+        bool offThere = x.name switch { "Bluetooth" => p.BluetoothOff, "Wi-Fi" => p.WifiOff, _ => p.InternetOff };
+        if (offHere || offThere)
+            return new PathChip("\uE738", x.name + " off", Off,
+                offHere ? $"{x.name} is switched off in Settings on this PC" : $"{x.name} is switched off in BlueHop on {p.Name}");
         return new PathChip(x.ok ? "\uE73E" : "\uE711", x.name, x.ok ? Ok : Off,
-            !enabled ? $"{x.name} is switched off in Settings" : x.ok ? $"Reaching it over {x.name}" : $"Not reaching it over {x.name} right now");
+            x.ok ? $"Reaching it over {x.name}" : $"Not reaching it over {x.name} right now");
     }).ToList();
 
     public static DeviceRow For(Peer p, Headset? h)

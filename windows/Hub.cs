@@ -27,6 +27,8 @@ public sealed class Peer
     public bool Online => Fresh(Via.Wifi) || Fresh(Via.Bluetooth) || Fresh(Via.Internet);
     /// <summary>The device says it's connected to the relay (its last hello or beacon).</summary>
     public bool NetUp;
+    /// <summary>Paths switched off in BlueHop on that device (from its hello).</summary>
+    public bool WifiOff, InternetOff, BluetoothOff;
     /// <summary>Our own relay connection is up.</summary>
     public static volatile bool RelayOnline;
     /// <summary>Neither Bluetooth nor Wi-Fi reaches it: messages have to go through the relay.</summary>
@@ -107,7 +109,7 @@ public sealed class Hub : IDisposable
 
     public void CodeChanged() { net.ApplySettings(); lock (gate) peers.Clear(); s.KnownPeers.Clear(); s.Save(); Changed?.Invoke(); }
     /// <summary>Bluetooth / internet switches changed.</summary>
-    public void PathsChanged() { net.ApplySettings(); Changed?.Invoke(); }
+    public void PathsChanged() { net.ApplySettings(); SendHello(true); Changed?.Invoke(); }
     public string InternetState => net.Relay.BlockedUntil > DateTime.UtcNow ? "Limit" : net.Relay.State;
     public DateTime RelayBlockedUntil => net.Relay.BlockedUntil;
     public string BluetoothState => net.Ble.State;
@@ -368,6 +370,8 @@ public sealed class Hub : IDisposable
         // Which backup paths work here, so other devices can show a ✗ straight away when one goes.
         ["lan"] = net.LanUp, ["net"] = net.Relay.State == "Online",
         ["li"] = HelloIntervals.lan, ["ri"] = HelloIntervals.relay,
+        // Which paths are switched off here on purpose (shown as "off" rather than as a failure on the other side).
+        ["uw"] = s.UseWifi, ["ui"] = s.UseInternet, ["ub"] = s.UseBluetooth,
     };
 
     void OnMessage(JsonObject m, Via via, IPEndPoint? from)
@@ -408,6 +412,9 @@ public sealed class Hub : IDisposable
                 if ((bool?)m["lan"] == false) p.LastWifi = DateTime.MinValue;
                 if ((bool?)m["net"] == false) p.LastInternet = DateTime.MinValue;
                 if (m["net"] is { } nu) p.NetUp = (bool)nu;
+                if (m["uw"] is { } uw) p.WifiOff = !(bool)uw;
+                if (m["ui"] is { } ui) p.InternetOff = !(bool)ui;
+                if (m["ub"] is { } ub) p.BluetoothOff = !(bool)ub;
             }
         switch (type)
         {

@@ -98,13 +98,13 @@ The tray icon / status-bar icon shows the state on its own:
 
 ## Install
 
-**Windows:** download `BlueHop-Windows-0.6.1.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
+**Windows:** download `BlueHop-Windows-0.6.2.zip` (6.6 MB) from [Releases](https://github.com/ganpatig/BlueHop/releases), unzip it anywhere and run `BlueHop.exe`. It uses the
 [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 10 or newer; if a PC doesn't have it, Windows
 shows a link to install it (`winget install Microsoft.DotNet.DesktopRuntime.10`). The first start opens Settings with your pair code and turns on start-with-Windows. Click **Allow** next to
 *Network access* to add the firewall rule (UDP 47810, local network only). After that BlueHop lives in the taskbar
 corner: click the headphones icon for the flyout, right-click for a quick menu.
 
-**Android:** install `BlueHop-0.6.1.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
+**Android:** install `BlueHop-0.6.2.apk` from [Releases](https://github.com/ganpatig/BlueHop/releases), type the pair code from the PC, allow "Nearby devices", and tap
 **Allow** on *Keep BlueHop running*. Optional: Settings → *Add Quick Settings tile*.
 
 **More PCs:** every device in a group shares one pair code. On the second laptop open Settings → *Join your other

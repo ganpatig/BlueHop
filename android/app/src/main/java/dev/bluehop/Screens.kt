@@ -234,7 +234,7 @@ private fun DevicesCard(s: UiState) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Boolean, paths: List<Pair<String, Boolean>> = emptyList()) {
+private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Boolean, paths: List<Pair<String, Boolean?>> = emptyList()) {
     ListItem(
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         leadingContent = {
@@ -262,11 +262,12 @@ private fun DeviceRow(icon: ImageVector, name: String, detail: String, has: Bool
                 // Each label stays on one line; labels that don't fit go to the next line (large text, narrow screens).
                 if (paths.isNotEmpty()) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     paths.forEach { (name, ok) ->
-                        val c = if (ok) Color(0xFF2E9E4F) else MaterialTheme.colorScheme.outline
+                        // Switched off on purpose: a dash and "off", so it doesn't look like something is broken.
+                        val c = if (ok == true) Color(0xFF2E9E4F) else MaterialTheme.colorScheme.outline
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(if (ok) Icons.Rounded.Check else Icons.Rounded.Close, null, Modifier.size(14.dp), tint = c)
+                            Icon(when (ok) { true -> Icons.Rounded.Check; false -> Icons.Rounded.Close; null -> Icons.Rounded.Remove }, null, Modifier.size(14.dp), tint = c)
                             Spacer(Modifier.width(3.dp))
-                            Text(name, style = MaterialTheme.typography.labelSmall, color = c, maxLines = 1, softWrap = false)
+                            Text(if (ok == null) "$name off" else name, style = MaterialTheme.typography.labelSmall, color = c, maxLines = 1, softWrap = false)
                         }
                     }
                 }

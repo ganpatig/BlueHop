@@ -10,7 +10,8 @@ data class PeerUi(
     val online: Boolean = true,
     val call: Boolean = false,
     /** Which ways reach this device right now, Bluetooth first. */
-    val paths: List<Pair<String, Boolean>> = listOf("Bluetooth" to true, "Wi-Fi" to true, "Internet" to true),
+    /** Each way to reach the device: true = works now, false = not right now, null = switched off (here or there). */
+    val paths: List<Pair<String, Boolean?>> = listOf("Bluetooth" to true, "Wi-Fi" to true, "Internet" to true),
 )
 
 /** Everything the screens show, read from the running service (or made up for screenshots in demo mode). */
@@ -58,7 +59,10 @@ data class UiState(
                         sel == null || p.headsets.isEmpty() || p.headsets.containsKey(sel.mac),
                         when (p.best) { Via.WIFI -> "Wi-Fi"; Via.BLUETOOTH -> "Bluetooth"; Via.INTERNET -> "Internet" },
                         online = p.online, call = p.call,
-                        paths = listOf("Bluetooth" to p.fresh(Via.BLUETOOTH), "Wi-Fi" to p.fresh(Via.WIFI), "Internet" to p.fresh(Via.INTERNET)))
+                        paths = listOf(
+                            "Bluetooth" to p.fresh(Via.BLUETOOTH).takeUnless { !prefs.getBoolean("useBluetooth", true) || p.bluetoothOff },
+                            "Wi-Fi" to p.fresh(Via.WIFI).takeUnless { !prefs.getBoolean("useWifi", true) || p.wifiOff },
+                            "Internet" to p.fresh(Via.INTERNET).takeUnless { !prefs.getBoolean("useInternet", true) || p.internetOff }))
                 },
                 auto = prefs.getBoolean("auto", true),
                 backgroundAllowed = bg,
@@ -80,7 +84,7 @@ data class UiState(
                     PeerUi("Galaxy Book6", false, hasHeadphones = true, playing = true, knowsHeadphones = true, via = "Bluetooth",
                         paths = listOf("Bluetooth" to true, "Wi-Fi" to true, "Internet" to true)),
                     PeerUi("Office desktop", false, hasHeadphones = false, playing = false, knowsHeadphones = true, via = "Internet",
-                        paths = listOf("Bluetooth" to false, "Wi-Fi" to false, "Internet" to true)),
+                        paths = listOf("Bluetooth" to false, "Wi-Fi" to null, "Internet" to true)),
                 ),
                 auto = auto, backgroundAllowed = true,
             )
